@@ -85,6 +85,8 @@ def _sanitize_csv_cell(val: Any) -> Any:
     """Prevents CSV/Excel formula injection (CWE-1236) on cells starting with = + - @ tab CR."""
     if not isinstance(val, str):
         return val
+    # Network banners carry control bytes: the csv module of Python 3.10 refuses NUL, spreadsheets dislike the rest
+    val = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", val)
     stripped = val.lstrip()
     if stripped and stripped[0] in ("=", "+", "-", "@", "\t", "\r"):
         return f"'{val}"

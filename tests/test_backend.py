@@ -808,6 +808,7 @@ def test_security_audit_regressions():
         {1: {"name": "Org"}},
     ).decode("utf-8")
     assert "'=HYPERLINK(" in csv_bytes
+    assert "badbanner" in csv_bytes
 
     docx_bytes = generate_docx_report(
         report_title="Audit",
