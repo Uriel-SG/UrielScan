@@ -98,7 +98,7 @@
   body {
     background-color: var(--bg-canvas);
     color: var(--text-primary);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     overflow-x: hidden;
@@ -112,6 +112,16 @@
     text-align: left;
     border: none;
     display: block;
+  }
+
+  code, pre {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+  }
+
+  /* Visible focus for keyboard users in every theme */
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   /* Strict anti-cliché tabular numbers on metrics */
@@ -136,46 +146,11 @@
   background: var(--border-strong);
 }
 
-/* Semantics helper classes */
-.bg-canvas {
-  background-color: var(--bg-canvas);
-}
-.bg-panel {
-  background-color: var(--bg-panel);
-}
-.bg-subtle {
-  background-color: var(--bg-subtle);
-}
-.bg-hover:hover {
-  background-color: var(--bg-hover);
-}
-.border-theme {
-  border-color: var(--border-default);
-}
-.border-theme-subtle {
-  border-color: var(--border-subtle);
-}
-.border-theme-strong {
-  border-color: var(--border-strong);
-}
-.text-theme-primary {
-  color: var(--text-primary);
-}
-.text-theme-secondary {
-  color: var(--text-secondary);
-}
-.text-theme-muted {
-  color: var(--text-muted);
-}
-.text-theme-accent {
-  color: var(--accent);
-}
+/* Colours such as bg-panel or text-theme-muted are defined in tailwind.config.js.
+   These classes sit in the components layer so that utilities can refine them. */
+@layer components {
 .bg-theme-accent {
-  background-color: var(--accent);
   color: var(--accent-text);
-}
-.border-theme-accent {
-  border-color: var(--accent);
 }
 .bg-theme-accent-soft {
   background-color: color-mix(in srgb, var(--accent) 16%, transparent);
@@ -247,4 +222,32 @@
 }
 .table-industrial tr:hover td {
   background-color: var(--bg-hover);
+}
+}
+
+/* Always wins over text-xs & co. on form controls */
+.input-industrial {
+  font-size: 0.8125rem;
+}
+
+/* The status palette is tuned for dark panels: darken text and lighten tints on the light theme. */
+[data-theme="swiss-light"] :is(.text-red-300, .text-red-400, .text-red-500) { color: #b91c1c; }
+[data-theme="swiss-light"] .text-orange-400 { color: #c2410c; }
+[data-theme="swiss-light"] :is(.text-amber-300, .text-amber-400, .text-amber-500) { color: #92400e; }
+[data-theme="swiss-light"] :is(.text-emerald-300, .text-emerald-400, .text-emerald-500, .text-teal-400) { color: #047857; }
+[data-theme="swiss-light"] :is(.text-sky-100, .text-sky-300, .text-sky-400) { color: #0369a1; }
+[data-theme="swiss-light"] :is(.text-cyan-300, .text-cyan-400) { color: #0e7490; }
+[data-theme="swiss-light"] :is(.text-purple-100, .text-purple-200, .text-purple-300, .text-purple-400, [class*="text-purple-200/"]) { color: #7e22ce; }
+[data-theme="swiss-light"] :is([class*="bg-red-950/"], [class*="bg-red-900/"]) { background-color: #fee2e2; }
+[data-theme="swiss-light"] [class*="bg-orange-950/"] { background-color: #ffedd5; }
+[data-theme="swiss-light"] [class*="bg-amber-950/"] { background-color: #fef3c7; }
+[data-theme="swiss-light"] [class*="bg-emerald-950/"] { background-color: #d1fae5; }
+[data-theme="swiss-light"] [class*="bg-sky-950/"] { background-color: #e0f2fe; }
+[data-theme="swiss-light"] [class*="bg-cyan-950/"] { background-color: #cffafe; }
+[data-theme="swiss-light"] :is([class*="bg-purple-950/"], [class*="bg-purple-900/"]) { background-color: #f3e8ff; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, ::before, ::after {
+    transition-duration: 0.01ms !important;
+  }
 }

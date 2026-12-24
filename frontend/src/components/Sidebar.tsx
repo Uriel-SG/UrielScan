@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   Crosshair,
@@ -12,6 +12,7 @@ import {
   PanelLeftOpen,
 } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
+import { usePermissions } from '../utils/permissions';
 
 export type ViewType = 
   | 'dashboard' 
@@ -27,21 +28,46 @@ interface SidebarProps {
   currentView: ViewType;
   onNavigate: (view: ViewType) => void;
   runningScansCount: number;
+  /** Below lg the sidebar is a drawer opened from the navbar. */
+  isDrawerOpen: boolean;
+  onCloseDrawer: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
   currentView,
   onNavigate,
   runningScansCount,
+  isDrawerOpen,
+  onCloseDrawer,
 }) => {
   const { L } = useI18n();
-  const [collapsed, setCollapsed] = useState<boolean>(() => {
+  const { canOperate } = usePermissions();
+  const [collapsedPref, setCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem('uriel_sidebar_collapsed') === '1';
     } catch {
       return false;
     }
   });
+
+  // The drawer always shows full labels; the collapsed preference is for the fixed sidebar.
+  const collapsed = collapsedPref && !isDrawerOpen;
+
+  useEffect(() => {
+    if (!isDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCloseDrawer();
+    };
+    // Widening the window makes the drawer a normal sidebar again.
+    const wide = window.matchMedia('(min-width: 1024px)');
+    const onWide = () => wide.matches && onCloseDrawer();
+    document.addEventListener('keydown', onKeyDown);
+    wide.addEventListener('change', onWide);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      wide.removeEventListener('change', onWide);
+    };
+  }, [isDrawerOpen, onCloseDrawer]);
 
   const toggleCollapsed = () => {
     setCollapsed((prev) => {
@@ -113,16 +139,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
       icon: Settings,
       badge: null,
     },
-  ];
+  ].filter((item) => item.id !== 'new-scan' || canOperate);
 
   return (
+    <>
+    {isDrawerOpen && <div className="lg:hidden fixed inset-0 top-14 z-30 bg-black/60" onClick={onCloseDrawer} aria-hidden="true" />}
     <aside
+      id="main-navigation"
       className={`${
-        collapsed ? 'w-16 px-2' : 'w-60 p-3'
-      } shrink-0 bg-panel border-r border-theme h-full overflow-hidden flex flex-col justify-between py-3 select-none transition-all duration-200`}
+        collapsed ? 'w-60 p-3 lg:w-16 lg:px-2' : 'w-60 p-3'
+      } ${
+        isDrawerOpen ? 'fixed top-14 bottom-0 left-0 z-40 h-auto shadow-2xl flex' : 'hidden lg:flex h-full'
+      } shrink-0 bg-panel border-r border-theme overflow-hidden flex-col justify-between py-3 select-none transition-all duration-200`}
     >
       {/* Navigation list */}
-      <div className="space-y-1 flex-1 min-h-0 overflow-y-auto">
+      <nav aria-label={L('Main navigation', 'Navigazione principale')} className="space-y-1 flex-1 min-h-0 overflow-y-auto">
         {!collapsed && (
           <div className="px-2.5 py-1.5 text-[10px] font-mono font-bold tracking-wider uppercase text-theme-muted">
             {L('Operational Navigation', 'Navigazione Operativa')}
@@ -135,6 +166,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               key={item.id}
               onClick={() => onNavigate(item.id)}
+              aria-current={isActive ? 'page' : undefined}
+              aria-label={collapsed ? item.label : undefined}
               title={collapsed ? `${item.label} — ${item.sublabel}` : undefined}
               className={`relative w-full flex items-center ${
                 collapsed ? 'justify-center px-0 py-2' : 'justify-between px-2.5 py-2 text-left'
@@ -172,7 +205,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
               {!collapsed && item.badge && (
                 <span
-                  className={`text-[9px] font-mono font-bold px-1 py-0.2 rounded border uppercase tracking-wider ${
+                  className={`text-[9px] font-mono font-bold px-1 py-px rounded border uppercase tracking-wider ${
                     item.badgeColor || 'border-theme-subtle bg-subtle text-theme-muted'
                   }`}
                 >
@@ -182,14 +215,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           );
         })}
-      </div>
+      </nav>
 
       {/* Collapse / Expand Sidebar Toggle */}
       <button
         type="button"
         onClick={toggleCollapsed}
         title={collapsed ? L('Expand Sidebar', 'Espandi Barra') : L('Collapse Sidebar', 'Comprimi Barra')}
-        className={`shrink-0 mt-2 w-full flex items-center ${
+        aria-label={collapsed ? L('Expand Sidebar', 'Espandi Barra') : L('Collapse Sidebar', 'Comprimi Barra')}
+        className={`shrink-0 mt-2 w-full hidden lg:flex items-center ${
           collapsed ? 'justify-center px-0 py-2' : 'justify-between px-2.5 py-2'
         } rounded border border-theme bg-subtle hover:bg-hover text-theme-secondary hover:text-theme-primary transition cursor-pointer`}
       >
@@ -207,5 +241,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </button>
     </aside>
+    </>
   );
 };

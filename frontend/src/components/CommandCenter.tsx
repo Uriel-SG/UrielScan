@@ -1,22 +1,21 @@
 import React, { useState } from 'react';
 import { 
-  ShieldAlert, 
-  AlertTriangle, 
   Server, 
   Activity, 
   Play, 
-  CheckCircle2, 
-  Clock, 
   Flame, 
   Layers, 
   Trash2,
   PlusCircle,
   ChevronRight,
-  ExternalLink 
 } from 'lucide-react';
 import { Scan, Finding, Organization } from '../types';
 import { ConfirmModal } from './UIFeedback';
 import { useI18n } from '../i18n/LanguageContext';
+import { usePermissions } from '../utils/permissions';
+import { clickable } from '../utils/ui';
+import { engineLabel, formatDateTime, isActiveScan, isOpenFinding } from '../utils/scan';
+import { ScanStatusPill } from './ScanOutcome';
 
 interface CommandCenterProps {
   scans: Scan[];
@@ -26,7 +25,7 @@ interface CommandCenterProps {
   onNavigateToScan: (scanId: string) => void;
   onNavigateToNewScan: () => void;
   onSelectFinding: (finding: Finding) => void;
-  onDeleteScan?: (scanId: string) => void;
+  onDeleteScan?: (scanId: string) => void | Promise<void>;
   onNavigateToScansWithFilter?: (options: {
     tab?: 'findings' | 'hosts' | 'logs';
     severity?: string;
@@ -47,6 +46,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   onNavigateToScansWithFilter,
 }) => {
   const { locale, L } = useI18n();
+  const { canOperate } = usePermissions();
   const [deleteTargetScan, setDeleteTargetScan] = useState<Scan | null>(null);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
 
@@ -56,9 +56,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     ? scans 
     : scans.filter((s) => s.org_id === selectedOrgId);
 
-  const filteredFindings = selectedOrgId === 'ALL'
+  const tenantFindings = selectedOrgId === 'ALL'
     ? findings
     : findings.filter((f) => f.org_id === selectedOrgId);
+  // Risk and priorities look at what is still open; triaged findings are shown apart
+  const filteredFindings = tenantFindings.filter(isOpenFinding);
+  const closedFindings = tenantFindings.length - filteredFindings.length;
 
   // Compute stats
   const criticalCount = filteredFindings.filter((f) => f.severity === 'Critical').length;
@@ -68,12 +71,13 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
   const infoCount = filteredFindings.filter((f) => f.severity === 'Info').length;
   const totalFindings = filteredFindings.length;
 
-  const runningScans = filteredScans.filter((s) => s.status === 'running').length;
+  const runningScans = filteredScans.filter(isActiveScan).length;
   const allDiscoveredHostIps = new Set<string>([
-    ...filteredFindings.map((f) => f.host),
+    ...tenantFindings.map((f) => f.host).filter(Boolean),
     ...filteredScans.flatMap((s) => (s.hosts || []).map((h) => h.ip)),
   ]);
-  const totalHosts = allDiscoveredHostIps.size;
+  // The list has no host details: the largest single scan is a safe lower bound
+  const totalHosts = Math.max(allDiscoveredHostIps.size, ...filteredScans.map((s) => s.hosts_count));
   const latestScanId = filteredScans[0]?.id;
 
   const handleDrillDown = (options: {
@@ -91,7 +95,10 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
   // Global Risk Score Calculation (0 - 100)
   const rawScore = (criticalCount * 25) + (highCount * 12) + (mediumCount * 4) + (lowCount * 1);
-  const riskScore = filteredScans.length === 0 ? 0 : Math.min(100, Math.max(0, rawScore));
+  const riskScore = Math.min(100, rawScore);
+  // Without at least one finished scan, a score of 0 would read as "safe"
+  const hasRiskData = filteredScans.some((s) => s.status === 'completed') || filteredFindings.length > 0;
+  const hasGaps = filteredScans.some((s) => s.status === 'completed' && s.incomplete);
 
   const getRiskColor = (score: number) => {
     if (score >= 70) return { text: 'text-red-500', bg: 'bg-red-500', label: L('HIGH', 'ELEVATO') };
@@ -99,19 +106,17 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     return { text: 'text-emerald-500', bg: 'bg-emerald-500', label: L('CONTROLLED', 'CONTROLLATO') };
   };
 
-  const riskMeta = getRiskColor(riskScore);
+  const riskMeta = hasRiskData
+    ? getRiskColor(riskScore)
+    : { text: 'text-theme-muted', bg: 'bg-theme-muted', label: L('NO DATA', 'NESSUN DATO') };
 
-  // Engine source counts (supporting consolidated multi-engine tags like "zap+nuclei")
-  const hasEngine = (src: string | undefined, key: string) =>
-    String(src || '').toLowerCase().split('+').includes(key.toLowerCase());
-
-  const engineCounts = {
-    nmap: filteredFindings.filter((f) => hasEngine(f.source_engine, 'nmap')).length,
-    nuclei: filteredFindings.filter((f) => hasEngine(f.source_engine, 'nuclei')).length,
-    zap: filteredFindings.filter((f) => hasEngine(f.source_engine, 'zap')).length,
-    native_web: filteredFindings.filter((f) => hasEngine(f.source_engine, 'native_web')).length,
-    native_net: filteredFindings.filter((f) => hasEngine(f.source_engine, 'native_net')).length,
-  };
+  // Findings per engine, from the data itself (consolidated tags such as "zap+nuclei" count for both)
+  const engineCounts = Object.entries(
+    filteredFindings.reduce<Record<string, number>>((acc, f) => {
+      for (const id of new Set(f.source_engine.toLowerCase().split('+').filter(Boolean))) acc[id] = (acc[id] || 0) + 1;
+      return acc;
+    }, {})
+  ).sort((x, y) => y[1] - x[1]);
 
   const topCriticalFindings = [...filteredFindings]
     .sort((a, b) => b.cvss - a.cvss)
@@ -123,6 +128,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
     try {
       await onDeleteScan(deleteTargetScan.id);
       setDeleteTargetScan(null);
+    } catch {
+      // the error is already shown: the dialog stays open to retry
     } finally {
       setIsDeleting(false);
     }
@@ -151,13 +158,13 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
         </div>
 
         <div className="flex items-center space-x-2">
-          <button
+          {canOperate && <button
             onClick={onNavigateToNewScan}
             className="btn-primary flex items-center space-x-1.5 px-3.5 py-1.5 text-xs font-semibold shadow-sm"
           >
             <Play className="w-3.5 h-3.5 fill-current" />
             <span>{L('New Scan', 'Nuova Scansione')}</span>
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -165,7 +172,8 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         {/* KPI 1: Risk Score Gauge */}
         <div
-          onClick={() => handleDrillDown({ tab: 'findings', severity: 'all', engine: 'all' })}
+          {...clickable(() => handleDrillDown({ tab: 'findings', severity: 'all', engine: 'all' }))}
+                role="button"
           title={L('Click to open all vulnerabilities detail in Scans & Results', 'Clicca per aprire il dettaglio di tutte le vulnerabilità in Scansioni & Risultati')}
           className="card-industrial p-3.5 space-y-2 cursor-pointer hover:border-theme-accent transition group"
         >
@@ -177,21 +185,29 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
           </div>
           <div className="flex items-baseline space-x-1.5">
             <span className={`text-3xl font-extrabold font-mono tabular-nums ${riskMeta.text}`}>
-              {riskScore}
+              {hasRiskData ? riskScore : '—'}
             </span>
             <span className="text-theme-muted font-mono text-xs">/ 100</span>
           </div>
           <div className="w-full bg-subtle h-1.5 rounded-full overflow-hidden border border-theme-subtle">
             <div 
               className={`h-full ${riskMeta.bg} transition-all duration-500 rounded-full`} 
-              style={{ width: `${riskScore}%` }} 
+              style={{ width: `${hasRiskData ? riskScore : 0}%` }} 
             />
           </div>
+          {(hasGaps || !hasRiskData) && (
+            <div className="text-[11px] text-amber-400">
+              {hasRiskData
+                ? L('Based also on incomplete scans', 'Calcolato anche su scansioni incomplete')
+                : L('No completed scan yet', 'Nessuna scansione ancora completata')}
+            </div>
+          )}
         </div>
 
         {/* KPI 2: Vulnerabilità Critiche / Alte */}
         <div
-          onClick={() => handleDrillDown({ tab: 'findings', severity: 'critical_high', engine: 'all' })}
+          {...clickable(() => handleDrillDown({ tab: 'findings', severity: 'critical_high', engine: 'all' }))}
+                role="button"
           title={L('Click to filter Critical & High vulnerabilities in Scans & Results', 'Clicca per filtrare le vulnerabilità Critiche & Alte in Scansioni & Risultati')}
           className="card-industrial p-3.5 space-y-2 cursor-pointer hover:border-red-500/70 transition group"
         >
@@ -207,18 +223,19 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               {criticalCount + highCount}
             </span>
             <span className="text-theme-muted text-xs font-mono">
-              ({criticalCount} Crit • {highCount} High)
+              ({criticalCount} {L('Crit', 'Crit')} • {highCount} {L('High', 'Alte')})
             </span>
           </div>
           <div className="text-[11px] text-theme-muted font-mono flex items-center justify-between">
-            <span>{L('Out of a total of', 'Su un totale di')} {totalFindings} {L('findings', 'findings')}</span>
+            <span>{L('Out of', 'Su')} {totalFindings} {L('open findings', 'finding aperti')}{closedFindings > 0 ? ` (+${closedFindings} ${L('closed', 'chiusi')})` : ''}</span>
             <span className="text-[10px] text-theme-accent opacity-80 group-hover:underline">{L('View details →', 'Vedi dettaglio →')}</span>
           </div>
         </div>
 
         {/* KPI 3: Host Esplorati */}
         <div
-          onClick={() => handleDrillDown({ tab: 'hosts', severity: 'all', engine: 'all' })}
+          {...clickable(() => handleDrillDown({ tab: 'hosts', severity: 'all', engine: 'all' }))}
+                role="button"
           title={L('Click to open Host & Ports map in Scans & Results', 'Clicca per aprire la mappa Host & Porte rilevate in Scansioni & Risultati')}
           className="card-industrial p-3.5 space-y-2 cursor-pointer hover:border-theme-accent transition group"
         >
@@ -243,22 +260,23 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
 
         {/* KPI 4: Motori Operativi */}
         <div
-          onClick={() => handleDrillDown({ tab: 'findings', severity: 'all', engine: 'all' })}
-          title={L('Click to explore findings by engine (Nmap, Nuclei, Web, Net)', 'Clicca per esplorare i finding suddivisi per motore (Nmap, Nuclei, Web, Net)')}
+          {...clickable(() => handleDrillDown({ tab: 'findings', severity: 'all', engine: 'all' }))}
+                role="button"
+          title={L('Click to explore the findings by engine', 'Clicca per esplorare i finding per motore')}
           className="card-industrial p-3.5 space-y-2 cursor-pointer hover:border-theme-accent transition group"
         >
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-theme-secondary group-hover:text-theme-primary transition flex items-center space-x-1">
-              <span>{L('Hybrid Engines', 'Motori Ibridi')}</span>
+              <span>{L('Engines with Findings', 'Motori con Finding')}</span>
               <ChevronRight className="w-3.5 h-3.5 opacity-0 group-hover:opacity-100 transition text-theme-accent" />
             </span>
             <Layers className="w-4 h-4 text-theme-accent" />
           </div>
           <div className="flex items-baseline space-x-2">
             <span className="text-3xl font-extrabold font-mono tabular-nums text-theme-primary">
-              4
+              {engineCounts.length}
             </span>
-            <span className="text-theme-muted text-xs font-mono">Nmap, Nuclei, Web, Net</span>
+            <span className="text-theme-muted text-xs font-mono truncate">{engineCounts.map(([id]) => engineLabel(id)).join(', ') || L('no findings yet', 'ancora nessun finding')}</span>
           </div>
           <div className="text-[11px] text-theme-muted font-mono flex items-center justify-between">
             <span>{L('Network, ports and web OWASP', 'Rete, porte e web OWASP')}</span>
@@ -277,35 +295,40 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             </h2>
             <div className="space-y-2 text-xs font-mono">
               <div
-                onClick={() => handleDrillDown({ tab: 'findings', severity: 'critical', engine: 'all' })}
+                {...clickable(() => handleDrillDown({ tab: 'findings', severity: 'critical', engine: 'all' }))}
+                role="button"
                 className="flex justify-between items-center p-2 rounded bg-subtle border border-theme hover:border-red-500/60 cursor-pointer transition"
               >
                 <span className="text-red-400 font-bold">{L('CRITICAL', 'CRITICA')}</span>
                 <span className="tabular-nums font-bold text-theme-primary">{criticalCount}</span>
               </div>
               <div
-                onClick={() => handleDrillDown({ tab: 'findings', severity: 'high', engine: 'all' })}
+                {...clickable(() => handleDrillDown({ tab: 'findings', severity: 'high', engine: 'all' }))}
+                role="button"
                 className="flex justify-between items-center p-2 rounded bg-subtle border border-theme hover:border-orange-500/60 cursor-pointer transition"
               >
                 <span className="text-orange-400 font-bold">{L('HIGH', 'ALTA')}</span>
                 <span className="tabular-nums font-bold text-theme-primary">{highCount}</span>
               </div>
               <div
-                onClick={() => handleDrillDown({ tab: 'findings', severity: 'medium', engine: 'all' })}
+                {...clickable(() => handleDrillDown({ tab: 'findings', severity: 'medium', engine: 'all' }))}
+                role="button"
                 className="flex justify-between items-center p-2 rounded bg-subtle border border-theme hover:border-amber-500/60 cursor-pointer transition"
               >
                 <span className="text-amber-400 font-bold">{L('MEDIUM', 'MEDIA')}</span>
                 <span className="tabular-nums font-bold text-theme-primary">{mediumCount}</span>
               </div>
               <div
-                onClick={() => handleDrillDown({ tab: 'findings', severity: 'low', engine: 'all' })}
+                {...clickable(() => handleDrillDown({ tab: 'findings', severity: 'low', engine: 'all' }))}
+                role="button"
                 className="flex justify-between items-center p-2 rounded bg-subtle border border-theme hover:border-sky-500/60 cursor-pointer transition"
               >
                 <span className="text-sky-400 font-bold">{L('LOW', 'BASSA')}</span>
                 <span className="tabular-nums font-bold text-theme-primary">{lowCount}</span>
               </div>
               <div
-                onClick={() => handleDrillDown({ tab: 'findings', severity: 'info', engine: 'all' })}
+                {...clickable(() => handleDrillDown({ tab: 'findings', severity: 'info', engine: 'all' }))}
+                role="button"
                 className="flex justify-between items-center p-2 rounded bg-subtle border border-theme hover:border-theme-accent cursor-pointer transition"
               >
                 <span className="text-theme-secondary font-bold">INFO</span>
@@ -318,42 +341,21 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             <h2 className="text-xs font-bold uppercase tracking-wider text-theme-secondary">
               {L('Detections by Engine', 'Rilevazioni per Motore')}
             </h2>
+            {engineCounts.length === 0 && (
+              <p className="text-xs text-theme-muted">{L('No open findings.', 'Nessun finding aperto.')}</p>
+            )}
             <div className="grid grid-cols-2 gap-2 text-xs font-mono">
-              <div
-                onClick={() => handleDrillDown({ tab: 'findings', severity: 'all', engine: 'nmap' })}
-                className="p-2.5 rounded bg-subtle border border-theme hover:border-theme-accent cursor-pointer transition"
-              >
-                <div className="text-[10px] text-theme-muted">Nmap NSE</div>
-                <div className="text-base font-bold text-theme-primary tabular-nums mt-0.5">{engineCounts.nmap}</div>
-              </div>
-              <div
-                onClick={() => handleDrillDown({ tab: 'findings', severity: 'all', engine: 'nuclei' })}
-                className="p-2.5 rounded bg-subtle border border-theme hover:border-theme-accent cursor-pointer transition"
-              >
-                <div className="text-[10px] text-theme-muted">Nuclei</div>
-                <div className="text-base font-bold text-theme-primary tabular-nums mt-0.5">{engineCounts.nuclei}</div>
-              </div>
-              <div
-                onClick={() => handleDrillDown({ tab: 'findings', severity: 'all', engine: 'zap' })}
-                className="p-2.5 rounded bg-subtle border border-theme hover:border-theme-accent cursor-pointer transition"
-              >
-                <div className="text-[10px] text-theme-muted">OWASP ZAP</div>
-                <div className="text-base font-bold text-theme-primary tabular-nums mt-0.5">{engineCounts.zap}</div>
-              </div>
-              <div
-                onClick={() => handleDrillDown({ tab: 'findings', severity: 'all', engine: 'native_web' })}
-                className="p-2.5 rounded bg-subtle border border-theme hover:border-theme-accent cursor-pointer transition"
-              >
-                <div className="text-[10px] text-theme-muted">Native Web</div>
-                <div className="text-base font-bold text-theme-primary tabular-nums mt-0.5">{engineCounts.native_web}</div>
-              </div>
-              <div
-                onClick={() => handleDrillDown({ tab: 'findings', severity: 'all', engine: 'native_net' })}
-                className="p-2.5 rounded bg-subtle border border-theme hover:border-theme-accent cursor-pointer transition"
-              >
-                <div className="text-[10px] text-theme-muted">Native Net/SSL</div>
-                <div className="text-base font-bold text-theme-primary tabular-nums mt-0.5">{engineCounts.native_net}</div>
-              </div>
+              {engineCounts.map(([id, count]) => (
+                <div
+                  key={id}
+                  {...clickable(() => handleDrillDown({ tab: 'findings', severity: 'all', engine: id }))}
+                  role="button"
+                  className="p-2.5 rounded bg-subtle border border-theme hover:border-theme-accent cursor-pointer transition"
+                >
+                  <div className="text-[10px] text-theme-muted truncate">{engineLabel(id)}</div>
+                  <div className="text-base font-bold text-theme-primary tabular-nums mt-0.5">{count}</div>
+                </div>
+              ))}
             </div>
           </div>
         </div>
@@ -375,18 +377,17 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
               {filteredScans.length === 0 ? (
                 <div className="p-6 text-center text-theme-muted border border-dashed border-theme rounded">
                   <p className="text-xs">{L('No scans present for the selected organization.', 'Nessuna scansione presente per l\'organizzazione selezionata.')}</p>
-                  <button
+                  {canOperate && <button
                     onClick={onNavigateToNewScan}
                     className="btn-primary mt-3 px-3 py-1.5 text-xs font-semibold inline-flex items-center space-x-1"
                   >
                     <PlusCircle className="w-3.5 h-3.5" />
                     <span>{L('Launch New Scan', 'Avvia Nuova Scansione')}</span>
-                  </button>
+                  </button>}
                 </div>
               ) : (
                 filteredScans.slice(0, 4).map((scan) => {
                   const org = organizations.find((o) => o.id === scan.org_id);
-                  const isRunning = scan.status === 'running';
 
                   return (
                     <div
@@ -394,29 +395,26 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                       className="p-3 rounded border border-theme bg-subtle hover:bg-hover transition flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                     >
                       <div
-                        onClick={() => onNavigateToScan(scan.id)}
+                        {...clickable(() => onNavigateToScan(scan.id))}
+                role="button"
                         className="cursor-pointer flex-1 space-y-1"
                       >
-                        <div className="flex items-center space-x-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-bold text-xs text-theme-primary">
                             {scan.name}
                           </span>
-                          {isRunning ? (
-                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded border border-amber-600 bg-amber-950/30 text-amber-400 animate-pulse">
-                              {L('IN PROGRESS', 'IN CORSO')} {scan.progress}%
-                            </span>
-                          ) : (
-                            <span className="text-[10px] font-mono px-1.5 py-0.2 rounded border border-theme-subtle text-theme-secondary uppercase">
-                              {scan.status}
-                            </span>
-                          )}
+                          <ScanStatusPill scan={scan} />
+                          {isActiveScan(scan) && <span className="text-[10px] font-mono font-bold text-amber-400">{scan.progress}%</span>}
                         </div>
-                        <div className="flex items-center space-x-2 text-[11px] text-theme-secondary font-mono">
+                        {scan.current_task && (isActiveScan(scan) || scan.status === 'failed') && (
+                          <div className="text-[11px] text-theme-secondary break-words">{scan.current_task}</div>
+                        )}
+                        <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-theme-secondary font-mono">
                           <span className="text-theme-accent">{org?.name || 'MSP'}</span>
                           <span>•</span>
                           <span className="truncate max-w-xs">{scan.targets}</span>
                           <span>•</span>
-                          <span>{new Date(scan.started_at).toLocaleTimeString(locale)}</span>
+                          <span>{formatDateTime(scan.started_at, locale, L('Not started yet', 'Non ancora avviata'))}</span>
                         </div>
                       </div>
 
@@ -438,11 +436,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                           </span>
                         </div>
 
-                        {onDeleteScan && (
+                        {onDeleteScan && canOperate && (
                           <button
                             onClick={() => setDeleteTargetScan(scan)}
                             className="btn-secondary p-1 text-theme-muted hover:text-red-400"
                             title={L('Delete scan', 'Elimina scansione')}
+                            aria-label={L('Delete scan', 'Elimina scansione')}
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -452,6 +451,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                           onClick={() => onNavigateToScan(scan.id)}
                           className="btn-secondary p-1 text-theme-secondary hover:text-theme-primary"
                           title={L('View details', 'Visualizza dettagli')}
+                          aria-label={L('View details', 'Visualizza dettagli')}
                         >
                           <ChevronRight className="w-3.5 h-3.5" />
                         </button>
@@ -473,7 +473,7 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
             <div className="space-y-2">
               {topCriticalFindings.length === 0 ? (
                 <div className="p-4 text-center text-xs text-theme-muted">
-                  {L('No critical or high-risk vulnerabilities recorded.', 'Nessuna vulnerabilità critica o ad alto rischio registrata.')}
+                  {L('No open vulnerabilities recorded.', 'Nessuna vulnerabilità aperta registrata.')}
                 </div>
               ) : (
                 topCriticalFindings.map((finding) => {
@@ -481,15 +481,21 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                   return (
                     <div
                       key={finding.id}
-                      onClick={() => onSelectFinding(finding)}
+                      {...clickable(() => onSelectFinding(finding))}
+                role="button"
                       className="p-2.5 rounded border border-theme bg-subtle hover:bg-hover transition cursor-pointer flex items-center justify-between gap-2"
                     >
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex items-center space-x-1.5 text-xs">
-                          <span className="text-[10px] font-mono font-bold px-1 py-0.2 rounded border uppercase border-red-600 bg-red-950/30 text-red-400">
+                          <span className={`text-[10px] font-mono font-bold px-1 py-px rounded border uppercase shrink-0 ${
+                            finding.severity === 'Critical' ? 'border-red-600 bg-red-950/30 text-red-400'
+                              : finding.severity === 'High' ? 'border-orange-600 bg-orange-950/40 text-orange-400'
+                              : finding.severity === 'Medium' ? 'border-amber-600 bg-amber-950/30 text-amber-400'
+                              : 'border-theme bg-panel text-theme-secondary'
+                          }`}>
                             {finding.severity}
                           </span>
-                          <span className="text-[10px] font-mono font-semibold px-1.5 py-0.2 rounded bg-panel border border-theme text-theme-accent shrink-0">
+                          <span className="text-[10px] font-mono font-semibold px-1.5 py-px rounded bg-panel border border-theme text-theme-accent shrink-0">
                             {fOrg?.name || `Org #${finding.org_id}`}
                           </span>
                           <span className="font-semibold text-theme-primary truncate">{finding.title}</span>
@@ -497,12 +503,12 @@ export const CommandCenter: React.FC<CommandCenterProps> = ({
                         <div className="text-[10px] font-mono text-theme-secondary truncate">
                           <span>{finding.host}</span>
                           {finding.port && <span>:{finding.port}</span>}
-                          <span className="ml-2 uppercase">({finding.source_engine})</span>
+                          <span className="ml-2">({finding.source_engine.split('+').map(engineLabel).join(' + ')})</span>
                         </div>
                       </div>
 
                       <div className="text-right shrink-0 font-mono">
-                        <span className="text-xs font-bold text-red-400 tabular-nums">CVSS {finding.cvss.toFixed(1)}</span>
+                        <span className="text-xs font-bold text-theme-primary tabular-nums">CVSS {finding.cvss.toFixed(1)}</span>
                       </div>
                     </div>
                   );

@@ -7,6 +7,8 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    // No data: URIs for fonts: the CSP allows only font-src 'self'.
+    assetsInlineLimit: 0,
   },
   server: {
     port: 5173,

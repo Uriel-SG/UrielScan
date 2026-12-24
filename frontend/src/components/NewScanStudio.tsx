@@ -22,6 +22,9 @@ import { Organization, NSEScript, Scan, RemoteAgent, NatCheckResult, WordlistIte
 import { api } from '../services/api';
 import { useToast } from './UIFeedback';
 import { useI18n } from '../i18n/LanguageContext';
+import { usePermissions } from '../utils/permissions';
+import { clickable } from '../utils/ui';
+import { getProfiles, PASSIVE_WEB_CHECKS, withTlsEngine } from '../utils/scanProfiles';
 import { InternalADPanel, InternalADConfig, DEFAULT_INTERNAL_AD_CONFIG } from './InternalADView';
 
 interface NewScanStudioProps {
@@ -34,96 +37,8 @@ interface NewScanStudioProps {
   onRefreshData?: () => void;
 }
 
-interface ProfileTemplate {
-  id: string;
-  name: string;
-  description: string;
-  engines: string[];
-  ports: string;
-  nmapFlags: { [flag: string]: boolean };
-  nseScripts: string[];
-  nucleiSeverity: string[];
-  nucleiTags: string[];
-  webChecks: string[];
-}
-
-const getProfiles = (L: (en: string, it: string) => string): ProfileTemplate[] => [
-  {
-    id: 'full-purple',
-    name: L('Full Purple Assessment (Network + Web)', 'Full Purple Assessment (Rete + Web)'),
-    description: L('Complete offensive/defensive assessment: Nmap NSE, Nuclei OWASP templates, OWASP ZAP, and Native Engine across network and web.', 'Valutazione completa offensiva/difensiva: Nmap NSE, Nuclei, OWASP ZAP e Native Engine su rete e web.'),
-    engines: ['nmap', 'native_web', 'native_net', 'nuclei', 'zap'],
-    ports: 'top-1000',
-    nmapFlags: { '-sV': true, '-sC': true, '-O': true, '-Pn': true, '-T4': true, '-sS': true },
-    nseScripts: ['ssl-enum-ciphers', 'http-headers', 'ssl-cert', 'http-title', 'ssh2-enum-algos', 'banner'],
-    nucleiSeverity: ['critical', 'high', 'medium'],
-    nucleiTags: ['cve', 'owasp', 'misconfig', 'exposure'],
-    webChecks: ['headers', 'cors', 'cookies', 'sensitive_files', 'sqli_probe', 'xss_probe', 'ssl']
-  },
-  {
-    id: 'quick-discovery',
-    name: L('Quick Network Discovery', 'Quick Network Discovery'),
-    description: L('Rapid reconnaissance scan: host discovery, top open ports, and service banners in seconds.', 'Scansione rapida di ricognizione: host discovery, top porte aperte e banner dei servizi in pochi secondi.'),
-    engines: ['nmap', 'native_net'],
-    ports: 'top-100',
-    nmapFlags: { '-sV': true, '-sC': false, '-O': false, '-Pn': true, '-T4': true, '-sS': true },
-    nseScripts: ['banner'],
-    nucleiSeverity: ['critical', 'high'],
-    nucleiTags: ['cve'],
-    webChecks: []
-  },
-  {
-    id: 'nse-sweep',
-    name: L('NSE Vulnerability Sweep', 'NSE Vulnerability Sweep'),
-    description: L('Massive sweep with Nmap NSE scripts for known vulnerabilities (EternalBlue, Path Traversal, weak SSL).', 'Sweep massivo con script Nmap NSE per vulnerabilità note (EternalBlue, Path Traversal, SSL deboli).'),
-    engines: ['nmap'],
-    ports: 'top-1000',
-    nmapFlags: { '-sV': true, '-sC': true, '-O': true, '-Pn': true, '-T4': true, '-sS': true },
-    nseScripts: ['vuln', 'ssl-enum-ciphers', 'smb-vuln-ms17-010', 'http-vuln-cve2021-41773'],
-    nucleiSeverity: [],
-    nucleiTags: [],
-    webChecks: []
-  },
-  {
-    id: 'web-owasp',
-    name: L('Web Application & OWASP Audit', 'Web Application & OWASP Audit'),
-    description: L('Audit focused on HTTP/HTTPS applications, security headers, sensitive files, OWASP ZAP, and Nuclei templates.', 'Audit incentrato su applicazioni HTTP/HTTPS, security headers, file sensibili, OWASP ZAP e Nuclei templates.'),
-    engines: ['native_web', 'nuclei', 'zap'],
-    ports: '80,443,8080,8443',
-    nmapFlags: { '-sV': true, '-sC': false, '-O': false, '-Pn': true, '-T4': true, '-sS': false },
-    nseScripts: ['http-headers', 'http-title', 'http-enum'],
-    nucleiSeverity: ['critical', 'high', 'medium', 'low', 'info'],
-    nucleiTags: ['owasp', 'cve', 'exposure', 'misconfig'],
-    webChecks: ['headers', 'cors', 'cookies', 'sensitive_files', 'sqli_probe', 'xss_probe', 'ssl']
-  },
-  {
-    id: 'ssl-crypto',
-    name: L('SSL/TLS & Crypto Check', 'SSL/TLS & Crypto Check'),
-    description: L('In-depth cryptographic inspection of X.509 certificates, weak cipher suites, TLS 1.0/1.1, and HSTS.', 'Ispezione crittografica approfondita dei certificati X.509, cipher suite deboli, TLS 1.0/1.1 e HSTS.'),
-    engines: ['nmap', 'native_web', 'native_net'],
-    ports: '443,8443',
-    nmapFlags: { '-sV': true, '-sC': false, '-O': false, '-Pn': true, '-T4': true, '-sS': false },
-    nseScripts: ['ssl-enum-ciphers', 'ssl-cert'],
-    nucleiSeverity: ['medium', 'low', 'info'],
-    nucleiTags: ['ssl', 'tls'],
-    webChecks: ['headers', 'ssl']
-  },
-  {
-    id: 'internal-ad',
-    name: L('Internal & AD Security', 'Internal & AD Security'),
-    description: L(
-      'Internal LAN, Active Directory & Entra ID audit: Responder listener, NetExec modular flags, Enum4linux-ng, BloodHound & AzureHound.',
-      'Audit rete interna LAN, Active Directory & Entra ID: listener Responder, flag modulari NetExec, Enum4linux-ng, BloodHound & AzureHound.'
-    ),
-    engines: ['internal_ad'],
-    ports: '88,135,139,389,445,636,3389,5985',
-    nmapFlags: { '-sV': true, '-sC': true, '-O': false, '-Pn': true, '-T4': true, '-sS': true },
-    nseScripts: ['smb-os-discovery', 'smb2-security-mode', 'ldap-rootdse'],
-    nucleiSeverity: ['critical', 'high', 'medium'],
-    nucleiTags: ['network', 'smb'],
-    webChecks: []
-  }
-];
+// What a remote probe can run (agent/urielscan_probe.py)
+const PROBE_ENGINES = ['nmap', 'nuclei', 'zap', 'native', 'native_net', 'native_web'];
 
 export const NewScanStudio: React.FC<NewScanStudioProps> = ({
   organizations,
@@ -136,6 +51,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
 }) => {
   const { locale, L } = useI18n();
   const { showToast } = useToast();
+  const { isAdmin } = usePermissions();
 
   const profiles = useMemo(() => getProfiles(L), [L]);
 
@@ -145,7 +61,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
   const [agents, setAgents] = useState<RemoteAgent[]>([]);
   const [selectedAgentId, setSelectedAgentId] = useState<string>('');
   const [scanName, setScanName] = useState<string>(() => L('Purple Assessment - Corporate Perimeter', 'Purple Assessment - Perimetro Aziendale'));
-  const [targets, setTargets] = useState<string>(initialOrg?.target_scope || '192.168.1.0/24');
+  const [targets, setTargets] = useState<string>(initialOrg?.target_scope || '');
   const [isManualTargetMode, setIsManualTargetMode] = useState<boolean>(false);
   const targetInputRef = useRef<HTMLInputElement>(null);
   const [isSavingScope, setIsSavingScope] = useState<boolean>(false);
@@ -185,7 +101,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
   useEffect(() => {
     api.getWordlists().then((data) => {
       setWordlistsData(data);
-    }).catch(() => {});
+    }).catch((err) => showToast(err.message, 'error'));
   }, []);
 
   const handleUploadCustomWordlist = async (category: 'dns' | 'web', file: File | null) => {
@@ -207,14 +123,11 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
 
   const handleDeleteCustomWordlist = async (category: 'dns' | 'web', filename: string) => {
     try {
-      const ok = await api.deleteWordlist(category, filename);
-      if (ok) {
-        const updated = await api.getWordlists();
-        setWordlistsData(updated);
-        if (category === 'dns' && subdomainWordlist === `custom:${filename}`) setSubdomainWordlist('n0kovo');
-        if (category === 'web' && dirWordlist === `custom:${filename}`) setDirWordlist('dirbuster_medium');
-        showToast(L('Custom wordlist deleted.', 'Wordlist personalizzata rimossa.'), 'info');
-      }
+      await api.deleteWordlist(category, filename);
+      if (category === 'dns' && subdomainWordlist === `custom:${filename}`) setSubdomainWordlist('n0kovo');
+      if (category === 'web' && dirWordlist === `custom:${filename}`) setDirWordlist('dirbuster_medium');
+      showToast(L('Custom wordlist deleted.', 'Wordlist personalizzata rimossa.'), 'info');
+      setWordlistsData(await api.getWordlists());
     } catch (err: any) {
       showToast(err?.message || L('Delete failed.', 'Eliminazione fallita.'), 'error');
     }
@@ -256,11 +169,15 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
           is_tor: res.is_tor,
           message: res.ip
             ? `${L('Visible Exit IP', 'Exit IP visibile')}: ${res.ip}${res.is_tor ? ' (Tor Exit Verified)' : ''}`
-            : L('Tor daemon started.', 'Demone Tor avviato.'),
+            : res.ok ? L('Tor daemon started.', 'Demone Tor avviato.') : (res.error || res.message || L('Tor is not available.', 'Tor non è disponibile.')),
         });
         showToast(
-          res.ip ? `Tor Exit IP: ${res.ip}` : L('Tor circuit active.', 'Circuito Tor attivo.'),
-          'success'
+          res.ip
+            ? `Tor Exit IP: ${res.ip}`
+            : res.ok
+            ? L('Tor circuit active.', 'Circuito Tor attivo.')
+            : (res.error || res.message || L('Tor is not available.', 'Tor non è disponibile.')),
+          res.ok ? 'success' : 'error'
         );
       } else if (routingMode === 'custom_proxy') {
         if (!customProxyUrl.trim()) {
@@ -293,9 +210,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
   useEffect(() => {
     api.getAgents().then((data) => {
       setAgents(data);
-    }).catch((err) => {
-      console.warn('Errore recupero sonde:', err);
-    });
+    }).catch((err) => showToast(err.message, 'error'));
   }, []);
 
   const availableProbes = useMemo(() => {
@@ -374,10 +289,21 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
     setSelectedAgentId('');
     setIsManualTargetMode(false);
     const nextOrg = organizations.find((o) => o.id === newOrgId);
-    if (nextOrg?.target_scope) {
-      setTargets(nextOrg.target_scope);
-    }
+    // Always replace: the previous client's targets must not end up in this client's scan
+    setTargets(nextOrg?.target_scope || '');
   };
+
+  // Organizations may arrive after the first render, or change from the navbar
+  const lastNavbarOrg = useRef<string>(selectedOrgId);
+  useEffect(() => {
+    const navbarChanged = lastNavbarOrg.current !== selectedOrgId;
+    lastNavbarOrg.current = selectedOrgId;
+    if (navbarChanged && selectedOrgId !== 'ALL' && organizations.some((o) => o.id === selectedOrgId)) {
+      if (selectedOrgId !== orgId) handleOrgChange(selectedOrgId);
+    } else if (organizations.length > 0 && !organizations.some((o) => o.id === orgId)) {
+      handleOrgChange(organizations[0].id);
+    }
+  }, [organizations, selectedOrgId]);
 
   const selectedNetworkValue = useMemo(() => {
     if (isManualTargetMode) return '__custom__';
@@ -448,14 +374,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
 
   const [nucleiSeverity, setNucleiSeverity] = useState<string[]>(['critical', 'high', 'medium']);
   const [nucleiTags, setNucleiTags] = useState<string[]>(['cve', 'owasp', 'misconfig']);
-  const [webChecks, setWebChecks] = useState<string[]>([
-    'headers',
-    'cors',
-    'cookies',
-    'sensitive_files',
-    'sqli_probe',
-    'ssl',
-  ]);
+  const [webChecks, setWebChecks] = useState<string[]>(() => profiles.find((p) => p.id === 'full-purple')?.webChecks || PASSIVE_WEB_CHECKS);
 
   const [nseSearch, setNseSearch] = useState<string>('');
   const [nseCategoryFilter, setNseCategoryFilter] = useState<string>('all');
@@ -491,6 +410,10 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
     showToast(L(`Profile "${prof.name}" applied to configuration.`, `Profilo "${prof.name}" applicato alla configurazione.`), 'info');
   };
 
+  const isProbe = Boolean(selectedAgentId);
+  const isEngineAvailable = (eng: string) => !isProbe || PROBE_ENGINES.includes(eng);
+  const isEngineOn = (eng: string) => Boolean(engines[eng]) && isEngineAvailable(eng);
+
   const toggleEngine = (eng: string) => {
     if (eng === 'internal_ad' && activeProfile === 'internal-ad' && engines.internal_ad) {
       showToast(
@@ -518,9 +441,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
   };
 
   const toggleWebCheck = (checkId: string) => {
-    setWebChecks((prev) =>
-      prev.includes(checkId) ? prev.filter((c) => c !== checkId) : [...prev, checkId]
-    );
+    setWebChecks((prev) => (prev.includes(checkId) ? prev.filter((c) => c !== checkId) : [...prev, checkId]));
   };
 
   const toggleNucleiSeverity = (sev: string) => {
@@ -575,12 +496,20 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
       return;
     }
 
-    const activeEnginesList = Object.entries(engines)
-      .filter(([, v]) => v)
-      .map(([k]) => k);
+    if (!orgId) {
+      showToast(L('Create an organization first (Settings).', "Crea prima un'organizzazione (Impostazioni)."), 'warning');
+      return;
+    }
+
+    const activeEnginesList = Object.keys(engines).filter(isEngineOn);
 
     if (activeEnginesList.length === 0) {
       showToast(L('Please select at least one active scanning engine.', 'Seleziona almeno un motore di scansione attivo.'), 'warning', L('Engines Disabled', 'Motori Disattivati'));
+      return;
+    }
+
+    if (isEngineOn('native_web') && !isProbe && webChecks.length === 0) {
+      showToast(L('Select at least one Native Web check, or turn that engine off.', 'Seleziona almeno un controllo Native Web, oppure disattiva quel motore.'), 'warning');
       return;
     }
 
@@ -598,31 +527,36 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
     const effectiveOnion = !selectedAgentId && routingMode === 'tor';
     const effectiveProxy = !selectedAgentId && routingMode === 'custom_proxy' ? customProxyUrl.trim() : undefined;
 
+    // Discovery modules run on the server only
+    const useSubdomains = enableSubdomainEnum && !isProbe;
+    const useDirs = enableDirEnum && !isProbe;
+
     const scanPayload = {
-      org_id: orgId || (organizations[0]?.id || '1'),
+      org_id: orgId,
       agent_id: selectedAgentId || null,
       name: scanName.trim() || `${L('Scan', 'Scansione')} ${new Date().toLocaleTimeString(locale)}`,
       targets: targets.trim(),
       scan_type: activeProfileObj?.name || 'Purple Assessment',
-      engines: activeEnginesList,
+      // A remote probe does not know the separate TLS engine
+      engines: isProbe ? activeEnginesList : withTlsEngine(activeEnginesList, webChecks),
       onion_mode: effectiveOnion,
       proxy_url: effectiveProxy,
-      enable_subdomain_enum: enableSubdomainEnum,
-      subdomain_wordlist: enableSubdomainEnum ? subdomainWordlist : undefined,
-      subdomain_checks: enableSubdomainEnum ? subdomainChecks : undefined,
-      cascade_subdomains: enableSubdomainEnum ? cascadeSubdomains : undefined,
-      cascade_limit: enableSubdomainEnum ? clampIntStr(cascadeLimit, 1, 50, 20) : undefined,
-      enable_dir_enum: enableDirEnum,
-      dir_wordlist: enableDirEnum ? dirWordlist : undefined,
-      dir_extensions: enableDirEnum ? dirExtensions.trim() : undefined,
-      dir_recursion: enableDirEnum ? dirRecursion : undefined,
-      dir_max_depth: enableDirEnum ? clampIntStr(dirMaxDepth, 1, 10, 2) : undefined,
-      dir_rate_limit: enableDirEnum ? clampIntStr(dirRateLimit, 10, 500, 100) : undefined,
-      dir_time_limit: enableDirEnum ? clampIntStr(dirTimeLimit, 30, 600, 180) : undefined,
+      enable_subdomain_enum: useSubdomains,
+      subdomain_wordlist: useSubdomains ? subdomainWordlist : undefined,
+      subdomain_checks: useSubdomains ? subdomainChecks : undefined,
+      cascade_subdomains: useSubdomains ? cascadeSubdomains : undefined,
+      cascade_limit: useSubdomains ? clampIntStr(cascadeLimit, 1, 50, 20) : undefined,
+      enable_dir_enum: useDirs,
+      dir_wordlist: useDirs ? dirWordlist : undefined,
+      dir_extensions: useDirs ? dirExtensions.trim() : undefined,
+      dir_recursion: useDirs ? dirRecursion : undefined,
+      dir_max_depth: useDirs ? clampIntStr(dirMaxDepth, 1, 10, 2) : undefined,
+      dir_rate_limit: useDirs ? clampIntStr(dirRateLimit, 10, 500, 100) : undefined,
+      dir_time_limit: useDirs ? clampIntStr(dirTimeLimit, 30, 600, 180) : undefined,
       enable_tech_fingerprint: enableTechFingerprint,
       enable_cve_intel: enableTechFingerprint ? enableCveIntel : false,
       enable_external_osint: enableExternalOsint,
-      ...(engines.internal_ad ? { internal_ad_config: internalAdConfig } : {}),
+      ...(isEngineOn('internal_ad') ? { internal_ad_config: internalAdConfig } : {}),
       config: {
         ports: portSelection === 'custom' ? customPorts : portSelection,
         nmap_flags: activeFlagsString,
@@ -633,14 +567,13 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
         zap_mode: zapMode,
         onion_mode: effectiveOnion,
         ...(effectiveProxy ? { proxy_url: effectiveProxy } : {}),
-        enable_subdomain_enum: enableSubdomainEnum,
-        enable_dir_enum: enableDirEnum,
+        enable_subdomain_enum: useSubdomains,
+        enable_dir_enum: useDirs,
       },
       nmap_args: liveNmapCommand,
       nse_scripts: selectedNseScripts,
       nuclei_tags: nucleiTags,
       nuclei_severity: nucleiSeverity,
-      web_checks: webChecks,
       zap_mode: zapMode,
     };
 
@@ -660,24 +593,25 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
       {/* Fixed Header bar (non-scrolling) */}
       <div className="shrink-0 px-4 lg:px-6 pt-4 lg:pt-6 pb-4 bg-canvas">
         <div className="max-w-7xl mx-auto">
-          <div className="card-industrial p-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="card-industrial p-3 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4">
             <div>
-              <div className="flex items-center space-x-2 text-[11px] uppercase font-bold tracking-wider text-theme-accent">
+              <div className="hidden sm:flex items-center space-x-2 text-[11px] uppercase font-bold tracking-wider text-theme-accent">
                 <Crosshair className="w-3.5 h-3.5" />
                 <span>{L('Purple Team & ZenMap++ Studio Configurator', 'Configuratore Purple Team & ZenMap++ Studio')}</span>
               </div>
               <h1 className="text-base font-bold text-theme-primary mt-0.5 tracking-tight">
                 {L('New Hybrid Security Scan', 'Nuova Scansione Ibrida di Sicurezza')}
               </h1>
-              <p className="text-xs text-theme-secondary mt-0.5">
+              <p className="hidden sm:block text-xs text-theme-secondary mt-0.5">
                 {L('Orchestrate Nmap with NSE scripts, native async probes and Nuclei templates in a single analysis cycle.', 'Orchestra Nmap con script NSE, probe asincrone native e template Nuclei in un unico ciclo di analisi.')}
               </p>
             </div>
 
             <div>
               <button
+                type="button"
                 onClick={handleLaunchScan}
-                disabled={isSubmitting}
+                disabled={isSubmitting || organizations.length === 0}
                 className="btn-primary flex items-center space-x-2 px-4 py-2 text-xs font-semibold shadow-sm disabled:opacity-50"
               >
                 {isSubmitting ? (
@@ -695,6 +629,12 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
       {/* Scrollable Configuration Sections */}
       <div className="flex-1 min-h-0 overflow-y-auto px-4 lg:px-6 pb-16">
         <div className="max-w-7xl mx-auto space-y-4">
+          {organizations.length === 0 && (
+            <div role="alert" className="p-3 rounded border border-amber-500/60 bg-amber-950/20 text-xs text-amber-400">
+              {L('No organization yet: create one in Settings before launching a scan.', 'Nessuna organizzazione: creane una nelle Impostazioni prima di avviare una scansione.')}
+            </div>
+          )}
+
           {/* Target & Scope */}
       <div className="card-industrial p-4 space-y-3">
         <h2 className="text-xs font-bold uppercase tracking-wider text-theme-secondary flex items-center space-x-2">
@@ -704,10 +644,11 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div>
-            <label className="block text-xs font-medium text-theme-secondary mb-1">
+            <label htmlFor="scan-org" className="block text-xs font-medium text-theme-secondary mb-1">
               {L('Client Organization', 'Organizzazione Cliente')}
             </label>
             <select
+              id="scan-org"
               value={orgId}
               onChange={(e) => handleOrgChange(e.target.value)}
               className="input-industrial w-full px-2.5 py-1.5 text-xs"
@@ -721,7 +662,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-theme-secondary mb-1 flex items-center justify-between">
+            <label htmlFor="scan-probe" className="block text-xs font-medium text-theme-secondary mb-1 flex items-center justify-between">
               <span>{L('Execution Probe', 'Sonda di Esecuzione')}</span>
               {availableProbes.length > 0 && (
                 <span className="text-[10px] font-mono text-theme-accent">
@@ -730,6 +671,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
               )}
             </label>
             <select
+              id="scan-probe"
               value={selectedAgentId}
               onChange={(e) => setSelectedAgentId(e.target.value)}
               className="input-industrial w-full px-2.5 py-1.5 text-xs"
@@ -746,10 +688,11 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-theme-secondary mb-1">
+            <label htmlFor="scan-name" className="block text-xs font-medium text-theme-secondary mb-1">
               {L('Identifying Name', 'Nome Identificativo')}
             </label>
             <input
+              id="scan-name"
               type="text"
               value={scanName}
               onChange={(e) => setScanName(e.target.value)}
@@ -760,7 +703,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
         </div>
 
         {selectedAgentId && (
-          <div className="text-[11px] font-mono flex items-center space-x-1.5 text-theme-muted bg-subtle p-2 rounded border border-theme">
+          <div className="text-[11px] font-mono flex flex-wrap items-center gap-1.5 text-theme-muted bg-subtle p-2 rounded border border-theme">
             <Radio className="w-3.5 h-3.5 text-theme-accent shrink-0" />
             <span>
               {L('Target scan will be pulled and executed by remote probe:', 'La scansione verrà prelevata ed eseguita dalla sonda remota:')}
@@ -768,15 +711,21 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
             <strong className="text-theme-primary">
               {availableProbes.find((a) => a.id === selectedAgentId)?.name}
             </strong>
+            {availableProbes.find((a) => a.id === selectedAgentId)?.status !== 'online' && (
+              <span className="text-amber-400">
+                {L('— not online: the scan stays queued until it connects.', '— non è online: la scansione resta in coda finché non si collega.')}
+              </span>
+            )}
           </div>
         )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
           <div>
-            <label className="block text-xs font-medium text-theme-secondary mb-1">
+            <label htmlFor="scan-networks" className="block text-xs font-medium text-theme-secondary mb-1">
               {L('Registered Internal Networks', 'Reti Interne Registrate')} ({selectedOrg?.name || L('Company', 'Azienda')})
             </label>
             <select
+              id="scan-networks"
               value={selectedNetworkValue}
               onChange={(e) => {
                 if (e.target.value === '__custom__') {
@@ -805,7 +754,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
 
           <div>
             <div className="flex items-center justify-between mb-1">
-              <label className="text-xs font-medium text-theme-secondary">
+              <label htmlFor="scan-targets" className="text-xs font-medium text-theme-secondary">
                 {L('Effective Target Scope (IP, CIDR or URL — Editable)', 'Target Scope Effettivo (IP, CIDR o URL — Modificabile)')}
               </label>
               {!isTargetAlreadyRegistered && targets.trim() && (
@@ -821,6 +770,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
               )}
             </div>
             <input
+              id="scan-targets"
               ref={targetInputRef}
               type="text"
               value={targets}
@@ -873,9 +823,10 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
             )}
           </div>
 
-          <div className={`grid grid-cols-1 sm:grid-cols-3 gap-2 ${selectedAgentId ? 'opacity-50 pointer-events-none' : ''}`}>
+          <fieldset disabled={isProbe} className="grid grid-cols-1 sm:grid-cols-3 gap-2 disabled:opacity-50">
             <button
               type="button"
+              aria-pressed={routingMode === 'direct'}
               onClick={() => {
                 setRoutingMode('direct');
                 setRoutingStatus(null);
@@ -897,6 +848,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
 
             <button
               type="button"
+              aria-pressed={routingMode === 'tor'}
               onClick={() => {
                 setRoutingMode('tor');
                 setRoutingStatus(null);
@@ -918,6 +870,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
 
             <button
               type="button"
+              aria-pressed={routingMode === 'custom_proxy'}
               onClick={() => {
                 setRoutingMode('custom_proxy');
                 setRoutingStatus(null);
@@ -936,7 +889,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                 {L('Dedicated VPS tunnel, VPN gateway or HTTP proxy', 'Tunnel VPS dedicato, VPN gateway o proxy HTTP')}
               </div>
             </button>
-          </div>
+          </fieldset>
 
           {!selectedAgentId && routingMode === 'tor' && (
             <div className="p-2.5 rounded border border-purple-500/40 bg-purple-950/20 space-y-2 text-xs">
@@ -947,7 +900,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     'Tutte le sonde Native TCP/SSL/Web, Nuclei e OWASP ZAP passeranno dal tunnel Tor SOCKS5h integrato. Nmap raw viene sostituito da Native Net via SOCKS5 per impedire IP/DNS leak. Nota: gli Exit Node Tor pubblici possono attivare blocchi Cloudflare/WAF.'
                   )}
                 </p>
-                <div className="flex items-center space-x-2 shrink-0">
+                {isAdmin && <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     disabled={isTestingRouting}
@@ -966,7 +919,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     <RefreshCw className={`w-3 h-3 ${isTestingRouting ? 'animate-spin' : ''}`} />
                     <span>{L('New Circuit', 'Nuovo Circuito')}</span>
                   </button>
-                </div>
+                </div>}
               </div>
               {routingStatus && (
                 <div className={`text-[11px] font-mono ${routingStatus.ok ? 'text-emerald-400' : 'text-red-400'}`}>
@@ -983,10 +936,11 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                   type="text"
                   value={customProxyUrl}
                   onChange={(e) => setCustomProxyUrl(e.target.value)}
-                  placeholder="socks5h://127.0.0.1:1080 or http://user:pass@proxy.host:8080"
+                  aria-label={L('Proxy URL', 'URL del proxy')}
+                  placeholder="socks5h://127.0.0.1:1080"
                   className="input-industrial flex-1 px-3 py-1.5 text-xs font-mono"
                 />
-                <button
+                {isAdmin && <button
                   type="button"
                   disabled={isTestingRouting || !customProxyUrl.trim()}
                   onClick={() => handleVerifyRouting(false)}
@@ -994,7 +948,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                 >
                   {isTestingRouting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Globe className="w-3.5 h-3.5" />}
                   <span>{L('Verify Exit IP', 'Verifica IP Proxy')}</span>
-                </button>
+                </button>}
               </div>
               {routingStatus && (
                 <div className={`text-[11px] font-mono ${routingStatus.ok ? 'text-emerald-400' : 'text-red-400'}`}>
@@ -1019,7 +973,9 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
             return (
               <div
                 key={prof.id}
-                onClick={() => handleApplyProfile(prof.id)}
+                {...clickable(() => handleApplyProfile(prof.id))}
+                role="button"
+                aria-pressed={isSelected}
                 className={`p-3 rounded border transition cursor-pointer flex flex-col justify-between ${
                   isSelected
                     ? 'border-theme-accent bg-subtle'
@@ -1060,20 +1016,22 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
           {[
-            { id: 'nmap', label: 'Nmap 7.95 + NSE', desc: L('Port discovery, OS & script NSE', 'Port discovery, OS & script NSE') },
+            { id: 'nmap', label: 'Nmap + NSE', desc: L('Port discovery, OS & script NSE', 'Port discovery, OS & script NSE') },
             { id: 'nuclei', label: 'Nuclei Engine', desc: L('Template matching CVE & misconfig', 'Template matching CVE & misconfig') },
             { id: 'zap', label: 'OWASP ZAP', desc: L('Integrated web DAST (deduped w/ Nuclei)', 'Web DAST integrato (no duplicati con Nuclei)') },
             { id: 'native_web', label: 'Native Web OWASP', desc: L('Headers, cookies, secrets, CORS', 'Headers, cookies, secrets, CORS') },
             { id: 'native_net', label: 'Native Network/SSL', desc: L('TLS cipher, certificates & banner', 'Cipher TLS, certificati & banner') },
             { id: 'internal_ad', label: 'Internal & AD', desc: L('Responder, NetExec, Enum4linux, BloodHound/Entra', 'Responder, NetExec, Enum4linux, BloodHound/Entra') },
           ].map((item) => {
-            const isLocked = item.id === 'internal_ad' && activeProfile === 'internal-ad';
+            const isUnavailable = !isEngineAvailable(item.id);
+            const isLocked = item.id === 'internal_ad' && activeProfile === 'internal-ad' && !isUnavailable;
             return (
               <label
                 key={item.id}
-                onClick={() => toggleEngine(item.id)}
                 title={
-                  isLocked
+                  isUnavailable
+                    ? L('Not available on a remote probe', 'Non disponibile su una sonda remota')
+                    : isLocked
                     ? L(
                         'Locked by Internal & AD Security profile (other engines remain selectable)',
                         'Vincolato dal profilo Internal & AD Security (altri motori selezionabili)'
@@ -1081,16 +1039,16 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     : undefined
                 }
                 className={`p-2.5 rounded border flex items-center space-x-2.5 transition ${
-                  isLocked ? 'cursor-not-allowed' : 'cursor-pointer'
+                  isLocked || isUnavailable ? 'cursor-not-allowed' : 'cursor-pointer'
                 } ${
-                  engines[item.id] ? 'border-theme-accent bg-subtle' : 'border-theme bg-panel opacity-60'
+                  isEngineOn(item.id) ? 'border-theme-accent bg-subtle' : 'border-theme bg-panel opacity-60'
                 }`}
               >
                 <input
                   type="checkbox"
-                  checked={Boolean(engines[item.id])}
-                  disabled={isLocked}
-                  readOnly
+                  checked={isEngineOn(item.id)}
+                  disabled={isLocked || isUnavailable}
+                  onChange={() => toggleEngine(item.id)}
                   className="rounded"
                 />
                 <div className="min-w-0 flex-1">
@@ -1098,7 +1056,9 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     <span className="truncate">{item.label}</span>
                     {isLocked && <Lock className="w-3 h-3 text-theme-accent shrink-0" />}
                   </div>
-                  <div className="text-[10px] text-theme-muted truncate">{item.desc}</div>
+                  <div className="text-[10px] text-theme-muted truncate">
+                    {isUnavailable ? L('Not available on a remote probe', 'Non disponibile su una sonda remota') : item.desc}
+                  </div>
                 </div>
               </label>
             );
@@ -1107,7 +1067,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
       </div>
 
       {/* Internal & AD Security Module (6th Engine Panel — Opt-In) */}
-      {engines.internal_ad && (
+      {isEngineOn('internal_ad') && (
         <InternalADPanel
           orgId={orgId}
           value={internalAdConfig}
@@ -1150,6 +1110,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                   <button
                     type="button"
                     key={p.id}
+                    aria-pressed={portSelection === p.id}
                     onClick={() => setPortSelection(p.id)}
                     className={`py-1 px-2 text-xs font-medium border rounded transition ${
                       portSelection === p.id
@@ -1164,6 +1125,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
               {portSelection === 'custom' && (
                 <input
                   type="text"
+                  aria-label={L('Custom ports', 'Porte personalizzate')}
                   value={customPorts}
                   onChange={(e) => setCustomPorts(e.target.value)}
                   placeholder="21,22,80,443,3389,8000-8100"
@@ -1183,6 +1145,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                   <button
                     type="button"
                     key={flag}
+                    aria-pressed={Boolean(nmapFlags[flag])}
                     onClick={() => toggleNmapFlag(flag)}
                     className={`py-1 px-1.5 text-center rounded border transition font-bold ${
                       nmapFlags[flag]
@@ -1208,6 +1171,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                   <button
                     type="button"
                     key={cat}
+                    aria-pressed={nseCategoryFilter === cat}
                     onClick={() => setNseCategoryFilter(cat)}
                     className={`px-1.5 py-0.5 rounded uppercase font-semibold transition ${
                       nseCategoryFilter === cat
@@ -1225,6 +1189,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
               <Search className="w-3.5 h-3.5 text-theme-muted absolute left-2.5 top-2" />
               <input
                 type="text"
+                aria-label={L('Filter NSE scripts', 'Filtra script NSE')}
                 value={nseSearch}
                 onChange={(e) => setNseSearch(e.target.value)}
                 placeholder={L('Filter scripts by name or category...', 'Filtra script per nome o categoria...')}
@@ -1236,9 +1201,8 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
               {filteredNSEScripts.map((script) => {
                 const isSelected = selectedNseScripts.includes(script.name);
                 return (
-                  <div
+                  <label
                     key={script.name}
-                    onClick={() => toggleNseScript(script.name)}
                     className={`p-2 rounded border transition cursor-pointer flex flex-col justify-between ${
                       isSelected
                         ? 'border-theme-accent bg-subtle'
@@ -1247,11 +1211,11 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                   >
                     <div>
                       <div className="flex items-center justify-between text-xs font-mono font-bold text-theme-primary">
-                        <span>{script.name}</span>
+                        <span className="min-w-0 break-all">{script.name}</span>
                         <input
                           type="checkbox"
                           checked={isSelected}
-                          readOnly
+                          onChange={() => toggleNseScript(script.name)}
                           className="rounded"
                         />
                       </div>
@@ -1259,7 +1223,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                         {script.description}
                       </p>
                     </div>
-                  </div>
+                  </label>
                 );
               })}
             </div>
@@ -1267,9 +1231,9 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
 
           {/* Live Command Preview */}
           <div className="p-2.5 rounded bg-subtle border border-theme space-y-1">
-            <div className="text-[10px] font-mono text-theme-muted flex items-center justify-between">
-              <span>{L('EFFECTIVE NMAP COMMAND ON SERVER:', 'COMANDO NMAP EFFETTIVO SUL SERVER:')}</span>
-              <span>{L('synchronized in real time', 'sincronizzato in tempo reale')}</span>
+            <div className="text-[10px] font-mono text-theme-muted flex flex-wrap items-center justify-between gap-x-2">
+              <span>{L('NMAP COMMAND PREVIEW', 'ANTEPRIMA COMANDO NMAP')}</span>
+              <span>{L('the server may adjust it; the exact one is in the scan log', 'il server può adattarlo; quello esatto è nel log della scansione')}</span>
             </div>
             <pre className="text-xs font-mono text-theme-primary overflow-x-auto select-all">
               {liveNmapCommand}
@@ -1289,33 +1253,35 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {engines.native_web && (
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-theme-secondary block">
+                <div className="text-xs font-semibold text-theme-secondary">
                   {L('Native Web OWASP Checks', 'Controlli Native Web OWASP')}
-                </label>
-                <div className="space-y-1">
+                </div>
+                <fieldset disabled={isProbe} className="space-y-1 disabled:opacity-60">
                   {[
-                    { id: 'headers', label: L('Security Headers (CSP, HSTS, X-Frame, Nosniff)', 'Security Headers (CSP, HSTS, X-Frame, Nosniff)') },
-                    { id: 'cors', label: L('CORS Misconfiguration & Origin Reflection', 'CORS Misconfiguration & Origin Reflection') },
-                    { id: 'cookies', label: L('Cookie Security Flags (HttpOnly, Secure)', 'Cookie Security Flags (HttpOnly, Secure)') },
-                    { id: 'sensitive_files', label: L('Sensitive Files (/.env, /.git, /swagger.json)', 'File Sensibili (/.env, /.git, /swagger.json)') },
-                    { id: 'sqli_probe', label: L('SQL Injection Syntax Probe', 'SQL Injection Syntax Probe') },
-                    { id: 'ssl', label: L('TLS 1.0/1.1 Cryptographic Audit & Cert Expiry', 'Audit Crittografico TLS 1.0/1.1 & Scadenza Cert') },
+                    { id: 'headers', label: L('Security headers (CSP, HSTS, X-Frame, nosniff)', 'Header di sicurezza (CSP, HSTS, X-Frame, nosniff)') },
+                    { id: 'cors', label: L('CORS misconfiguration and origin reflection', 'Configurazione CORS errata e origin reflection') },
+                    { id: 'cookies', label: L('Cookie flags (HttpOnly, Secure)', 'Flag dei cookie (HttpOnly, Secure)') },
+                    { id: 'sensitive_files', label: L('Sensitive files (/.env, /.git)', 'File sensibili (/.env, /.git)') },
+                    { id: 'ssl', label: L('Deprecated TLS versions and certificate', 'Versioni TLS deprecate e certificato') },
+                    { id: 'sqli_probe', label: L('SQL injection probe (sends payloads)', 'Sonda SQL injection (invia payload)') },
+                    { id: 'xss_probe', label: L('Reflected XSS probe (sends payloads)', 'Sonda XSS riflesso (invia payload)') },
                   ].map((check) => (
-                    <label
-                      key={check.id}
-                      onClick={() => toggleWebCheck(check.id)}
-                      className="flex items-center space-x-2 text-xs text-theme-secondary hover:text-theme-primary cursor-pointer"
-                    >
+                    <label key={check.id} className="flex items-center space-x-2 text-xs text-theme-secondary hover:text-theme-primary cursor-pointer">
                       <input
                         type="checkbox"
                         checked={webChecks.includes(check.id)}
-                        readOnly
+                        onChange={() => toggleWebCheck(check.id)}
                         className="rounded"
                       />
                       <span>{check.label}</span>
                     </label>
                   ))}
-                </div>
+                </fieldset>
+                {isProbe && (
+                  <p className="text-[11px] text-theme-muted">
+                    {L('A remote probe runs its own fixed set of web checks.', 'Una sonda remota esegue un proprio insieme fisso di controlli web.')}
+                  </p>
+                )}
               </div>
             )}
 
@@ -1331,6 +1297,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                       <button
                         type="button"
                         key={sev}
+                        aria-pressed={isSel}
                         onClick={() => toggleNucleiSeverity(sev)}
                         className={`px-2 py-0.5 rounded text-xs font-mono uppercase font-semibold border transition ${
                           isSel
@@ -1345,7 +1312,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                 </div>
 
                 <div className="p-2 rounded bg-subtle border border-theme space-y-0.5 mt-2">
-                  <div className="text-[10px] font-mono text-theme-muted">{L('NUCLEI COMMAND:', 'COMANDO NUCLEI:')}</div>
+                  <div className="text-[10px] font-mono text-theme-muted">{L('NUCLEI COMMAND PREVIEW', 'ANTEPRIMA COMANDO NUCLEI')}</div>
                   <pre className="text-xs font-mono text-theme-primary overflow-x-auto">
                     {liveNucleiCommand}
                   </pre>
@@ -1367,9 +1334,10 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                       )}
                     </div>
                   </div>
-                  <div className="flex items-center space-x-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
+                      aria-pressed={zapMode === 'baseline'}
                       onClick={() => setZapMode('baseline')}
                       className={`px-2.5 py-1 rounded text-xs font-mono border ${
                         zapMode === 'baseline' ? 'border-theme-accent bg-subtle text-theme-primary font-semibold' : 'border-theme bg-panel text-theme-muted'
@@ -1379,6 +1347,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     </button>
                     <button
                       type="button"
+                      aria-pressed={zapMode === 'full'}
                       onClick={() => setZapMode('full')}
                       className={`px-2.5 py-1 rounded text-xs font-mono border ${
                         zapMode === 'full' ? 'border-theme-accent bg-subtle text-theme-primary font-semibold' : 'border-theme bg-panel text-theme-muted'
@@ -1388,6 +1357,11 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     </button>
                   </div>
                 </div>
+                {zapMode === 'full' && (
+                  <p className="text-[11px] text-amber-400">
+                    {L('Full mode sends attack payloads to the target: use it only with written authorization.', 'La modalità completa invia payload di attacco al target: usala solo con autorizzazione scritta.')}
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -1416,7 +1390,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
           )}
         </div>
 
-        <div className={`grid grid-cols-1 lg:grid-cols-2 gap-4 ${selectedAgentId ? 'opacity-50 pointer-events-none' : ''}`}>
+        <fieldset disabled={isProbe} className="grid grid-cols-1 lg:grid-cols-2 gap-4 disabled:opacity-50">
           {/* Module A: Subdomain & DNS / Takeover Intelligence */}
           <div className={`p-3 rounded border space-y-3 transition ${enableSubdomainEnum ? 'border-theme-accent bg-subtle' : 'border-theme bg-panel'}`}>
             <label className="flex items-start justify-between gap-3 cursor-pointer">
@@ -1430,13 +1404,13 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
               </div>
               <input
                 type="checkbox"
-                checked={enableSubdomainEnum}
+                checked={enableSubdomainEnum && !isProbe}
                 onChange={(e) => setEnableSubdomainEnum(e.target.checked)}
                 className="mt-1 h-4 w-4 accent-theme-accent shrink-0"
               />
             </label>
 
-            {enableSubdomainEnum && (
+            {enableSubdomainEnum && !isProbe && (
               <div className="pt-2 border-t border-theme-subtle space-y-3 text-xs">
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
@@ -1449,7 +1423,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                       <input
                         type="file"
                         accept=".txt"
-                        className="hidden"
+                        className="sr-only"
                         onChange={(e) => {
                           handleUploadCustomWordlist('dns', e.target.files?.[0] || null);
                           e.target.value = '';
@@ -1458,6 +1432,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     </label>
                   </div>
                   <select
+                    aria-label={L('Subdomain wordlist', 'Wordlist sottodomini')}
                     value={subdomainWordlist}
                     onChange={(e) => setSubdomainWordlist(e.target.value)}
                     className="input-industrial w-full px-2.5 py-1.5 text-xs font-mono"
@@ -1491,6 +1466,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                               onClick={() => handleDeleteCustomWordlist('dns', cw.filename)}
                               className="text-red-400 hover:text-red-300"
                               title={L('Delete custom wordlist', 'Elimina wordlist')}
+                              aria-label={`${L('Delete custom wordlist', 'Elimina wordlist')}: ${cw.filename}`}
                             >
                               <Trash2 className="w-3 h-3" />
                             </button>
@@ -1548,6 +1524,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                       <input
                         type="text"
                         inputMode="numeric"
+                        aria-label={L('Max live hosts', 'Max host vivi')}
                         value={cascadeLimit}
                         onChange={(e) => {
                           if (/^\d*$/.test(e.target.value)) setCascadeLimit(e.target.value);
@@ -1575,13 +1552,13 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
               </div>
               <input
                 type="checkbox"
-                checked={enableDirEnum}
+                checked={enableDirEnum && !isProbe}
                 onChange={(e) => setEnableDirEnum(e.target.checked)}
                 className="mt-1 h-4 w-4 accent-theme-accent shrink-0"
               />
             </label>
 
-            {enableDirEnum && (
+            {enableDirEnum && !isProbe && (
               <div className="pt-2 border-t border-theme-subtle space-y-3 text-xs">
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
@@ -1594,7 +1571,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                       <input
                         type="file"
                         accept=".txt"
-                        className="hidden"
+                        className="sr-only"
                         onChange={(e) => {
                           handleUploadCustomWordlist('web', e.target.files?.[0] || null);
                           e.target.value = '';
@@ -1603,6 +1580,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     </label>
                   </div>
                   <select
+                    aria-label={L('Directory wordlist', 'Wordlist directory')}
                     value={dirWordlist}
                     onChange={(e) => setDirWordlist(e.target.value)}
                     className="input-industrial w-full px-2.5 py-1.5 text-xs font-mono"
@@ -1632,6 +1610,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                               onClick={() => handleDeleteCustomWordlist('web', cw.filename)}
                               className="text-red-400 hover:text-red-300"
                               title={L('Delete custom wordlist', 'Elimina wordlist')}
+                              aria-label={`${L('Delete custom wordlist', 'Elimina wordlist')}: ${cw.filename}`}
                             >
                               <Trash2 className="w-3 h-3" />
                             </button>
@@ -1643,10 +1622,11 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <div>
-                    <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+                    <label htmlFor="dir-ext" className="text-[11px] font-semibold text-theme-secondary block mb-1">
                       {L('Extensions (optional)', 'Estensioni (opzionale)')}
                     </label>
                     <input
+              id="dir-ext"
                       type="text"
                       value={dirExtensions}
                       onChange={(e) => setDirExtensions(e.target.value)}
@@ -1655,10 +1635,11 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+                    <label htmlFor="dir-rate" className="text-[11px] font-semibold text-theme-secondary block mb-1">
                       {L('Rate Limit (req/s)', 'Rate Limit (req/s)')}
                     </label>
                     <input
+              id="dir-rate"
                       type="text"
                       inputMode="numeric"
                       value={dirRateLimit}
@@ -1671,10 +1652,11 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+                    <label htmlFor="dir-time" className="text-[11px] font-semibold text-theme-secondary block mb-1">
                       {L('Time Limit (sec)', 'Limite Tempo (sec)')}
                     </label>
                     <input
+              id="dir-time"
                       type="text"
                       inputMode="numeric"
                       value={dirTimeLimit}
@@ -1703,6 +1685,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
                     <input
                       type="text"
                       inputMode="numeric"
+                      aria-label={L('Max depth', 'Profondità massima')}
                       value={dirMaxDepth}
                       disabled={!dirRecursion}
                       onChange={(e) => {
@@ -1717,10 +1700,10 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
               </div>
             )}
           </div>
-        </div>
+        </fieldset>
 
         {/* Module C: Tech Stack Fingerprinting & CVE / PoC Intel */}
-        <div className={`grid grid-cols-1 md:grid-cols-2 gap-4 pt-1 ${selectedAgentId ? 'opacity-50 pointer-events-none' : ''}`}>
+        <fieldset disabled={isProbe} className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1 disabled:opacity-50">
           <div className={`p-3 rounded border transition ${enableTechFingerprint ? 'border-theme-accent bg-subtle' : 'border-theme bg-panel'}`}>
             <label className="flex items-start justify-between gap-3 cursor-pointer">
               <div>
@@ -1747,7 +1730,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
             </label>
           </div>
 
-          <div className={`p-3 rounded border transition ${enableTechFingerprint && enableCveIntel ? 'border-theme-accent bg-subtle' : 'border-theme bg-panel'} ${!enableTechFingerprint ? 'opacity-50 pointer-events-none' : ''}`}>
+          <div className={`p-3 rounded border transition ${enableTechFingerprint && enableCveIntel ? 'border-theme-accent bg-subtle' : 'border-theme bg-panel'} ${!enableTechFingerprint ? 'opacity-50' : ''}`}>
             <label className="flex items-start justify-between gap-3 cursor-pointer">
               <div>
                 <div className="text-xs font-bold text-theme-primary">
@@ -1791,7 +1774,7 @@ export const NewScanStudio: React.FC<NewScanStudioProps> = ({
               />
             </label>
           </div>
-        </div>
+        </fieldset>
       </div>
         </div>
       </div>

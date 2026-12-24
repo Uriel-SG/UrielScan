@@ -1,6 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { 
-  ShieldCheck, 
   Lock, 
   User, 
   KeyRound, 
@@ -28,6 +27,16 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
   const [totpCode, setTotpCode] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showSetupHint, setShowSetupHint] = useState(false);
+
+  // The backend allows the hint only on a local install that still has the default password.
+  useEffect(() => {
+    let active = true;
+    api.getSetupHint().then((hint) => active && setShowSetupHint(hint)).catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleCredentialsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -47,8 +56,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
       } else if (res.user) {
         onLoginSuccess(res.user);
       } else {
-        // Fallback user state
-        onLoginSuccess({ id: 1, username: username.trim(), two_factor_enabled: false });
+        setError(L('Unexpected answer from the server. Please try again.', 'Risposta inattesa dal server. Riprova.'));
       }
     } catch (err: any) {
       setError(err.message || L('Invalid credentials or connection error.', 'Credenziali non valide o errore di connessione.'));
@@ -72,7 +80,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
       if (res.user) {
         onLoginSuccess(res.user);
       } else {
-        onLoginSuccess({ id: 1, username, two_factor_enabled: true });
+        setError(L('Unexpected answer from the server. Please try again.', 'Risposta inattesa dal server. Riprova.'));
       }
     } catch (err: any) {
       setError(err.message || L('Invalid or expired 2FA code. Please try again.', 'Codice 2FA errato o scaduto. Riprova.'));
@@ -108,18 +116,18 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
               <button
                 type="button"
                 onClick={() => setLang('en')}
-                className={`px-1 py-0.2 rounded font-bold uppercase transition-colors ${
-                  lang === 'en' ? 'bg-theme-accent text-white' : 'text-theme-muted hover:text-theme-primary'
+                className={`px-1 py-px rounded font-bold uppercase transition-colors ${
+                  lang === 'en' ? 'bg-theme-accent' : 'text-theme-muted hover:text-theme-primary'
                 }`}
               >
                 EN
               </button>
-              <span className="text-theme-subtle">|</span>
+              <span className="text-theme-muted">|</span>
               <button
                 type="button"
                 onClick={() => setLang('it')}
-                className={`px-1 py-0.2 rounded font-bold uppercase transition-colors ${
-                  lang === 'it' ? 'bg-theme-accent text-white' : 'text-theme-muted hover:text-theme-primary'
+                className={`px-1 py-px rounded font-bold uppercase transition-colors ${
+                  lang === 'it' ? 'bg-theme-accent' : 'text-theme-muted hover:text-theme-primary'
                 }`}
               >
                 IT
@@ -128,7 +136,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
           </div>
 
           {error && (
-            <div className="mb-4 p-2.5 rounded border border-red-500/30 bg-red-950/20 text-red-400 text-xs flex items-center gap-2">
+            <div role="alert" className="mb-4 p-2.5 rounded border border-red-500/30 bg-red-950/20 text-red-400 text-xs flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span>{error}</span>
             </div>
@@ -137,7 +145,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
           {step === 'credentials' ? (
             <form onSubmit={handleCredentialsSubmit} className="space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-theme-secondary mb-1">
+                <label htmlFor="login-username" className="block text-xs font-semibold text-theme-secondary mb-1">
                   {L('Username', 'Nome Utente')}
                 </label>
                 <div className="relative">
@@ -145,19 +153,22 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
                     <User className="w-4 h-4" />
                   </span>
                   <input
+                    id="login-username"
                     type="text"
+                    autoComplete="username"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     required
                     autoFocus
-                    placeholder="admin"
                     className="input-industrial w-full pl-9 pr-3 py-2 text-xs"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-theme-secondary mb-1">
+                <label htmlFor="login-password" className="block text-xs font-semibold text-theme-secondary mb-1">
                   {L('Operator Password', 'Password Operatore')}
                 </label>
                 <div className="relative">
@@ -165,7 +176,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
                     <Lock className="w-4 h-4" />
                   </span>
                   <input
+                    id="login-password"
                     type="password"
+                    autoComplete="current-password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     required
@@ -192,11 +205,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
                 </button>
               </div>
 
-              <div className="mt-4 pt-3 border-t border-theme-subtle text-center">
+              {showSetupHint && <div className="mt-4 pt-3 border-t border-theme-subtle text-center">
                 <p className="text-[11px] text-theme-muted font-mono">
                   {L('Default installation credentials: ', 'Credenziali predefinite installazione: ')}<strong className="text-theme-secondary">admin / admin</strong>
                 </p>
-              </div>
+              </div>}
             </form>
           ) : (
             <form onSubmit={handleTotpSubmit} className="space-y-4">
@@ -216,6 +229,9 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
                 <input
                   type="text"
                   maxLength={6}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  aria-label={L('6-digit code', 'Codice a 6 cifre')}
                   value={totpCode}
                   onChange={(e) => setTotpCode(e.target.value.replace(/\D/g, ''))}
                   required
@@ -230,6 +246,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, currentThe
                   type="button"
                   onClick={() => {
                     setStep('credentials');
+                    setTotpCode('');
                     setError(null);
                   }}
                   className="btn-secondary py-2 px-3 text-xs flex items-center gap-1"

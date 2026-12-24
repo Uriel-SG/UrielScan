@@ -31,6 +31,7 @@ export interface Finding {
     mitre_attack_id?: string;
   };
   created_at: string;
+  first_seen_at?: string;
 }
 
 export interface HostInfo {
@@ -52,6 +53,12 @@ export interface HostInfo {
     low: number;
     info: number;
   };
+}
+
+export interface EngineOutcome {
+  status: 'ok' | 'partial' | 'failed' | 'skipped';
+  reason?: string;
+  findings?: number;
 }
 
 export type ScanStatus = 'pending' | 'queued' | 'running' | 'completed' | 'failed' | 'stopped';
@@ -102,6 +109,12 @@ export interface Scan {
   };
   status: ScanStatus;
   progress: number;
+  current_task?: string;
+  engine_status?: Record<string, EngineOutcome>;
+  incomplete?: boolean;
+  risk_score?: number;
+  risk_label?: string;
+  /** Empty while the scan is queued and has not started yet. */
   started_at: string;
   completed_at?: string;
   findings_count: {
@@ -112,6 +125,8 @@ export interface Scan {
     info: number;
   };
   hosts_count: number;
+  /** Enrichment modules (CVE, OSINT, tech) that did not fully work: they do not make the scan incomplete. */
+  module_problems?: Scan["engine_status"];
   hosts?: HostInfo[];
   logs: string[];
   cloud_posture?: CloudPostureSummary;
@@ -149,7 +164,16 @@ export interface ScannerProfile {
   ai_api_key_masked?: string;
   ai_model: string;
   ai_base_url?: string;
+  notify_webhook_configured?: boolean;
+  notify_min_severity?: NotifyMinSeverity;
 }
+
+export type NotifyMinSeverity = 'always' | 'critical' | 'high' | 'medium' | 'low';
+
+export type ScannerProfileUpdate = Partial<ScannerProfile> & {
+  notify_webhook_url?: string;
+  clear_notify_webhook?: boolean;
+};
 
 export interface WordlistItem {
   id: string;
@@ -325,17 +349,53 @@ export interface Schedule {
   frequency: 'hourly' | 'daily' | 'weekly' | 'monthly' | 'cron';
   cron_expr?: string;
   time_of_day?: string;
-  day_of_week?: number;
+  day_of_week?: string;
+  day_of_month?: number;
+  scan_config?: Record<string, any>;
   enabled: boolean;
   last_run?: string;
   next_run?: string;
 }
 
+export type UserRole = 'admin' | 'analyst' | 'viewer';
+
 export interface AuthUser {
   id: number;
   username: string;
+  role: UserRole;
+  must_change_password: boolean;
   two_factor_enabled: boolean;
   totp_enabled?: boolean;
+}
+
+export interface ManagedUser {
+  id: number;
+  username: string;
+  role: UserRole;
+  totp_enabled: boolean;
+  must_change_password: boolean;
+  disabled: boolean;
+  last_login?: string | null;
+  created_at?: string | null;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  created_at: string;
+  username?: string | null;
+  client_ip?: string | null;
+  action: string;
+  detail?: string | null;
+  status?: string | number | null;
+}
+
+export interface ScanDiff {
+  base_scan_id: string | null;
+  base_scan_name?: string;
+  base_scan_date?: string;
+  new: Finding[];
+  resolved: Finding[];
+  persisting: Finding[];
 }
 
 export interface LoginResponse {
@@ -406,6 +466,7 @@ export interface ProbeInstallerPackage {
   local_download_path: string;
   silent_command: string;
   expires_in_seconds: number;
+  token?: string;
 }
 
 export interface CloudPostureSummary {
