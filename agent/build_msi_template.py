@@ -1,8 +1,10 @@
 """Build a clean, Windows Installer-compliant base MSI template with embedded PyInstaller probe binary and a patchable 32KB config slot."""
 
 import ctypes
+import re
 import shutil
 import subprocess
+import sys
 import uuid
 from ctypes import wintypes
 from pathlib import Path
@@ -12,6 +14,7 @@ AGENT_DIR = ROOT_DIR / "agent"
 TEMPLATES_DIR = AGENT_DIR / "templates"
 BUILD_WORK = AGENT_DIR / "build_work"
 BUILD_DIST = AGENT_DIR / "build_dist"
+PROBE_VERSION = re.search(r'^VERSION = "([0-9.]+)"', (AGENT_DIR / "urielscan_probe.py").read_text(encoding="utf-8"), re.M)[1]
 OUTPUT_MSI = TEMPLATES_DIR / "urielscan_probe_base.msi"
 
 SLOT_SIZE = 32768
@@ -86,6 +89,19 @@ def make_slot_bytes(payload_json: bytes = b"{}") -> bytes:
     if pad_len < 0:
         raise ValueError("Payload exceeds fixed 32KB slot")
     return CFG_START + payload_json + (b" " * pad_len) + CFG_END
+
+
+def build_probe_exe() -> None:
+    """Freeze agent/urielscan_probe.py with PyInstaller (pip install pyinstaller certifi)."""
+    subprocess.run(
+        [
+            sys.executable, "-m", "PyInstaller", "--onefile", "--noconsole", "--clean", "--noconfirm",
+            "--name", "urielscan_probe", "--hidden-import", "certifi", "--collect-data", "certifi",
+            "--distpath", str(BUILD_DIST), "--workpath", str(BUILD_WORK), "--specpath", str(BUILD_WORK),
+            str(AGENT_DIR / "urielscan_probe.py"),
+        ],
+        check=True,
+    )
 
 
 def build_template() -> None:
@@ -170,7 +186,7 @@ def build_template() -> None:
             ("UpgradeCode", upgrade_code),
             ("ProductName", "UrielScan Remote Probe"),
             ("Manufacturer", "UrielScan Security"),
-            ("ProductVersion", "1.0.0"),
+            ("ProductVersion", PROBE_VERSION),
             ("ProductLanguage", "1033"),
             ("ALLUSERS", "1"),
             ("MSIFASTINSTALL", "7"),
@@ -196,7 +212,7 @@ def build_template() -> None:
 
         # File & Media
         _exec_sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `DiskPrompt`, `Cabinet`, `VolumeLabel`, `Source`) VALUES (1, 1, NULL, '#probe.cab', NULL, NULL)")
-        _exec_sql(db, f"INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Version`, `Language`, `Attributes`, `Sequence`) VALUES ('UrielScanProbeExe', 'ProbeComponent', 'URIELS~1.EXE|urielscan_probe.exe', {exe_size}, '1.0.0.0', NULL, 0, 1)")
+        _exec_sql(db, f"INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Version`, `Language`, `Attributes`, `Sequence`) VALUES ('UrielScanProbeExe', 'ProbeComponent', 'URIELS~1.EXE|urielscan_probe.exe', {exe_size}, '{PROBE_VERSION}.0', NULL, 0, 1)")
 
         # Custom Actions (Type 3090 = 2 EXE + 16 installed File + 1024 Deferred + 2048 NoImpersonate SYSTEM)
         # Note: Deferred EXE custom actions expand properties directly inside Target at schedule time (never [CustomActionData]).
@@ -248,4 +264,5 @@ def build_template() -> None:
 
 
 if __name__ == "__main__":
+    build_probe_exe()
     build_template()
