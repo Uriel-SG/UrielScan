@@ -1,7 +1,9 @@
 import argparse
 import atexit
+import importlib.util
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -19,11 +21,38 @@ def _configure_windowless_streams() -> None:
     if sys.stdout is not None and sys.stderr is not None:
         return
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if LOG_FILE.is_file() and LOG_FILE.stat().st_size > 10 * 1024 * 1024:
+        try:
+            LOG_FILE.replace(LOG_FILE.with_suffix(".log.1"))
+        except OSError:
+            pass
     log_fh = open(LOG_FILE, "a", encoding="utf-8", buffering=1)
     if sys.stdout is None:
         sys.stdout = log_fh
     if sys.stderr is None:
         sys.stderr = log_fh
+
+
+def _ensure_dependencies() -> None:
+    """After an update made by copying files, install the packages the new version adds."""
+    required = {
+        "fastapi": "fastapi", "uvicorn": "uvicorn", "httpx": "httpx", "socksio": "httpx[socks]", "apscheduler": "apscheduler",
+        "multipart": "python-multipart", "qrcode": "qrcode", "reportlab": "reportlab", "dns": "dnspython", "cryptography": "cryptography", "yaml": "PyYAML",
+    }
+    missing = [package for module, package in required.items() if importlib.util.find_spec(module) is None]
+    if not missing:
+        return
+    print(f"[*] Dipendenze mancanti ({', '.join(missing)}): installazione da requirements.txt...")
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    result = subprocess.run(
+        [sys.executable.replace("pythonw.exe", "python.exe"), "-m", "pip", "install", "-r", str(BASE_DIR / "requirements.txt")],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, **options,
+    )
+    if result.returncode != 0:
+        print(result.stdout[-2000:], result.stderr[-2000:])
+        print("[!] Installazione dipendenze fallita. Eseguire a mano: python -m pip install -r requirements.txt")
+        raise SystemExit(1)
+    importlib.invalidate_caches()
 
 
 def _is_port_listening(host: str, port: int, timeout: float = 0.35) -> bool:
@@ -55,7 +84,6 @@ def print_banner(host: str, port: int):
   URIELSCAN - Next-Generation Purple Team Vulnerability Platform
 ========================================================================
   [+] Server avviato su : http://{host}:{port}
-  [+] Documentazione API: http://{host}:{port}/docs
   [+] Premere CTRL+C o eseguire stop.bat per arrestare il servizio.
 ========================================================================
 """
@@ -72,6 +100,8 @@ def main():
     parser.add_argument("--no-browser", action="store_true", help="Non aprire automaticamente il browser all'avvio")
 
     args = parser.parse_args()
+
+    _ensure_dependencies()
 
     # Ensure current directory is in sys.path
     if str(BASE_DIR) not in sys.path:
@@ -115,6 +145,7 @@ def main():
             port=args.port,
             reload=args.reload,
             use_colors=is_tty,
+            server_header=False,
         )
     finally:
         _remove_pid_file()

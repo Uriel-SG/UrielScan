@@ -20,7 +20,7 @@ if exist ".venv\Scripts\python.exe" (
         exit /b 1
     )
     set "PY_BIN=python"
-    python -c "import fastapi, uvicorn, socksio" >nul 2>&1
+    python -c "import fastapi, uvicorn, socksio, cryptography, yaml" >nul 2>&1
     if %errorlevel% neq 0 (
         echo [*] Dipendenze mancanti: installazione da requirements.txt...
         python -m pip install -r requirements.txt --quiet
