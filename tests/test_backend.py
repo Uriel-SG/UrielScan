@@ -1,6 +1,8 @@
 import io
+import platform
 import sys
 import time
+import zipfile
 import pytest
 from pathlib import Path
 from fastapi.testclient import TestClient
