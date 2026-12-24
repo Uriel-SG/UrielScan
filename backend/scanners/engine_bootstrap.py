@@ -5,7 +5,7 @@ import copy
 import os
 import sys
 import threading
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 from backend.scanners.nmap_engine import detect_nmap, install_nmap
 from backend.scanners.nuclei_engine import detect_nuclei, install_nuclei
@@ -53,6 +53,15 @@ def _set_engine_state(engine: str, status: str, message: str = "") -> None:
         BOOTSTRAP_STATE["engines"][engine] = {"status": status, "message": message}
 
 
+def _detect(detect_fn: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+    """One detector that crashes must not keep the others from being installed (or the server from starting)."""
+    try:
+        return detect_fn() or {}
+    except Exception as exc:
+        print(f"[UrielScan Bootstrap] {getattr(detect_fn, '__name__', 'detect')}: {type(exc).__name__}: {exc}")
+        return {}
+
+
 async def ensure_all_engines(force: bool = False) -> Dict[str, Any]:
     """Check Nmap, Nuclei, OWASP ZAP, Tor, and Web Recon engines and install any missing components sequentially."""
     if not _RUN_LOCK.acquire(blocking=False):
@@ -76,7 +85,7 @@ async def ensure_all_engines(force: bool = False) -> Dict[str, Any]:
         ]
 
         for name, detect_fn, install_fn in checks:
-            det = detect_fn()
+            det = _detect(detect_fn)
             if det.get("installed") and not force:
                 _set_engine_state(name, "installed", det.get("version") or "ready")
                 continue
@@ -123,7 +132,7 @@ def start_engine_bootstrap_background(force: bool = False, allow_in_test: bool =
         ("subzy", detect_subzy),
         ("prowler", detect_prowler),
     ):
-        det = detect_fn()
+        det = _detect(detect_fn)
         if det.get("installed"):
             _set_engine_state(name, "installed", det.get("version") or "ready")
         else:

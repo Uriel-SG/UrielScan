@@ -3,8 +3,9 @@ import re
 import html
 import json
 import time
-import uuid
 import shutil
+import socket
+import tempfile
 import asyncio
 import platform
 import subprocess
@@ -15,7 +16,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 
-from backend.scanners.archive_utils import safe_extract_tar, safe_extract_zip, stream_download
+from backend.scanners.archive_utils import (
+    cached_probe, github_asset_sha256, safe_extract_tar, safe_extract_zip, stream_download,
+)
+from backend.scanners.common import EngineStatus, parse_targets, run_process
 from backend.scanners.tor_engine import validate_proxy_url
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -23,7 +27,7 @@ BIN_DIR = BASE_DIR / "bin"
 BIN_DIR.mkdir(parents=True, exist_ok=True)
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
-_SAFE_URL_HOST_RE = re.compile(r"^[A-Za-z0-9.\-:\[\]/_?=&%]+$")
+_MAX_URLS = 20
 
 KNOWN_ZAP_PATHS = [
     r"C:\Program Files\ZAP\Zed Attack Proxy\zap.bat",
@@ -51,26 +55,31 @@ def _zap_api_request(base_url: str, path: str, params: Optional[Dict[str, str]] 
     url = f"{base_url.rstrip('/')}{path}{qs}"
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "UrielScan-ZAP/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # No environment proxy: the daemon is local and the URL carries its API key
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            data = json.loads(resp.read(32 * 1024 * 1024).decode("utf-8", errors="replace"))
             return data if isinstance(data, dict) else None
     except Exception:
         return None
 
 
 def _check_java_major(java_bin: str) -> int:
-    try:
-        proc = subprocess.run([java_bin, "-version"], capture_output=True, text=True, timeout=5)
+    def _ask() -> int:
+        try:
+            proc = subprocess.run([java_bin, "-version"], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return 0
         out = (proc.stderr or "") + "\n" + (proc.stdout or "")
         m = re.search(r'(?:version\s+"|openjdk\s+)(\d+)(?:\.(\d+))?', out, re.IGNORECASE)
-        if m:
-            maj = int(m.group(1))
-            return int(m.group(2) or 0) if maj == 1 else maj
-    except Exception:
-        pass
-    return 0
+        if not m:
+            return 0
+        maj = int(m.group(1))
+        return int(m.group(2) or 0) if maj == 1 else maj
+
+    return cached_probe("java", java_bin, _ask) or 0
 
 
 def _find_java_bin(min_major: int = 17) -> Optional[str]:
@@ -141,6 +150,11 @@ def detect_zap() -> Dict[str, Any]:
                 "path": zap_url,
             }
 
+    return _detect_zap_cli()
+
+
+def _detect_zap_cli() -> Dict[str, Any]:
+    """Local ZAP installation, ignoring any running daemon."""
     # 2. Check portable ZAP in bin/zap (requires usable Java 17+ or adjacent JRE)
     target_script = "zap.bat" if platform.system() == "Windows" else "zap.sh"
     for sub_bin in sorted(BIN_DIR.glob(f"zap/**/{target_script}"), reverse=True):
@@ -179,25 +193,23 @@ def detect_zap() -> Dict[str, Any]:
     return {"installed": False, "mode": "none", "version": "", "path": ""}
 
 
+_CONFIDENCE = {"false positive": 0, "low": 1, "medium": 2, "high": 3, "confirmed": 4, "user confirmed": 4}
+
+
+def _zap_confidence(value: Any) -> int:
+    """0 = false positive ... 4 = confirmed. The API answers in words, the XML report in numbers."""
+    text = str(value if value is not None else "").strip().lower()
+    return int(text) if text.isdigit() else _CONFIDENCE.get(text, 2)
+
+
 def _map_zap_risk(riskcode: Any, confidence: Any, title: str) -> Tuple[str, float]:
     try:
         rc = int(riskcode)
-    except Exception:
+    except (TypeError, ValueError):
         t = str(riskcode or "").lower()
-        if "high" in t:
-            rc = 3
-        elif "med" in t:
-            rc = 2
-        elif "low" in t:
-            rc = 1
-        else:
-            rc = 0
+        rc = 3 if t.startswith("high") else 2 if t.startswith("med") else 1 if t.startswith("low") else 0
 
-    try:
-        conf = int(confidence)
-    except Exception:
-        conf = 2
-
+    conf = _zap_confidence(confidence)
     t_low = title.lower()
     if rc == 3 and conf >= 2 and any(
         kw in t_low for kw in ("sql injection", "remote os command", "command injection", "remote code", "path traversal", "xxe")
@@ -205,7 +217,7 @@ def _map_zap_risk(riskcode: Any, confidence: Any, title: str) -> Tuple[str, floa
         return "critical", 9.3
 
     if rc >= 3:
-        return "high", 7.5
+        return ("high", 7.5) if conf >= 2 else ("medium", 5.0)
     if rc == 2:
         return "medium", 5.3
     if rc == 1:
@@ -228,10 +240,13 @@ def _extract_host_port(url_str: str, fallback_host: str = "") -> Tuple[str, int,
     s = (url_str or "").strip()
     if not s:
         return fallback_host or "localhost", 80, "http"
-    parsed = urllib.parse.urlparse(s if "://" in s else f"http://{s}")
-    scheme = parsed.scheme.lower() or "http"
-    host = (parsed.hostname or fallback_host or "localhost").lower()
-    port = parsed.port or (443 if scheme == "https" else 80)
+    try:
+        parsed = urllib.parse.urlparse(s if "://" in s else f"http://{s}")
+        scheme = parsed.scheme.lower() or "http"
+        host = (parsed.hostname or fallback_host or "localhost").lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:  # malformed link found on the target
+        return fallback_host or "localhost", 0, "http"
     service = "https" if scheme == "https" or port in (443, 8443) else "http"
     return host, port, service
 
@@ -242,6 +257,8 @@ def parse_zap_alerts(alerts: List[Dict[str, Any]], fallback_host: str = "") -> L
     for a in alerts:
         if not isinstance(a, dict):
             continue
+        if _zap_confidence(a.get("confidence")) == 0:
+            continue  # marked as false positive in ZAP
         title = str(a.get("alert") or a.get("name") or "OWASP ZAP Finding").strip()
         sev, cvss = _map_zap_risk(a.get("riskcode", a.get("risk", 0)), a.get("confidence", 2), title)
         url_val = str(a.get("url") or "")
@@ -304,6 +321,8 @@ def parse_zap_xml(xml_content: str, fallback_host: str = "") -> List[Dict[str, A
             title = (alert.findtext("alert") or alert.findtext("name") or "OWASP ZAP Finding").strip()
             riskcode = alert.findtext("riskcode") or alert.findtext("riskdesc") or "0"
             confidence = alert.findtext("confidence") or "2"
+            if _zap_confidence(confidence) == 0:
+                continue
             sev, cvss = _map_zap_risk(riskcode, confidence, title)
             raw_cwe = (alert.findtext("cweid") or "").strip()
             cwe_id = f"CWE-{raw_cwe}" if raw_cwe.isdigit() and int(raw_cwe) > 0 else ""
@@ -358,18 +377,24 @@ def parse_zap_xml(xml_content: str, fallback_host: str = "") -> List[Dict[str, A
 
 def _format_web_urls(targets: str) -> List[str]:
     urls: List[str] = []
-    for raw in [t.strip() for t in targets.replace(",", " ").split() if t.strip()]:
-        if raw.startswith("-"):
+    for t in parse_targets(targets)[0]:
+        if t.is_group:
             continue
-        if not _SAFE_URL_HOST_RE.match(raw):
-            continue
-        if raw.lower().startswith(("http://", "https://")):
-            urls.append(raw)
+        if t.scheme:
+            urls.append(t.raw)
         else:
             # Prefer HTTPS and HTTP for plain host/IP targets
-            urls.append(f"https://{raw}")
-            urls.append(f"http://{raw}")
+            urls += [t.url("https"), t.url("http")]
     return list(dict.fromkeys(urls))
+
+
+def _in_scope(alert_url: str, url: str) -> bool:
+    try:
+        a, b = urllib.parse.urlsplit(alert_url), urllib.parse.urlsplit(url)
+        ports = {"http": 80, "https": 443}
+        return a.hostname == b.hostname and (a.port or ports.get(a.scheme)) == (b.port or ports.get(b.scheme))
+    except ValueError:
+        return False
 
 
 async def _run_zap_api_scan(
@@ -378,49 +403,163 @@ async def _run_zap_api_scan(
     urls: List[str],
     zap_mode: str,
     log: Callable[[str, str], None],
+    should_stop: Optional[Callable[[], bool]] = None,
+    status: Optional[EngineStatus] = None,
 ) -> List[Dict[str, Any]]:
-    all_alerts: List[Dict[str, Any]] = []
-    for u in urls:
-        log("INFO", f"[OWASP ZAP API] Spider avviato su {u}...")
-        sp = await asyncio.to_thread(
-            _zap_api_request, zap_url, "/JSON/spider/action/scan/", {"url": u, "maxChildren": "25"}, api_key, 10.0
-        )
-        if not sp or "scan" not in sp:
-            continue
-        spider_id = str(sp["scan"])
+    status = status if status is not None else EngineStatus()
 
-        deadline = time.monotonic() + 90.0
-        while time.monotonic() < deadline:
-            st = await asyncio.to_thread(
-                _zap_api_request, zap_url, "/JSON/spider/view/status/", {"scanId": spider_id}, api_key, 5.0
-            )
-            if st and int(st.get("status", 0)) >= 100:
-                break
+    async def call(path: str, params: Optional[Dict[str, str]] = None, timeout: float = 10.0) -> Optional[Dict[str, Any]]:
+        return await asyncio.to_thread(_zap_api_request, zap_url, path, params, api_key, timeout)
+
+    async def wait_for(kind: str, scan_id: str, seconds: float, what: str) -> None:
+        """Wait for a spider/active scan and stop it in the daemon if it overruns or the user stops."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and not (should_stop and should_stop()):
+            st = await call(f"/JSON/{kind}/view/status/", {"scanId": scan_id})
+            if st and str(st.get("status", "")).isdigit() and int(st["status"]) >= 100:
+                return
             await asyncio.sleep(1.5)
+        await call(f"/JSON/{kind}/action/stop/", {"scanId": scan_id})
+        status.degrade("partial", f"{what} interrotto prima della fine")
 
-        if zap_mode == "full":
-            log("INFO", f"[OWASP ZAP API] Active Scan avviato su {u}...")
-            asc = await asyncio.to_thread(
-                _zap_api_request, zap_url, "/JSON/ascan/action/scan/", {"url": u, "recurse": "true"}, api_key, 10.0
-            )
-            if asc and "scan" in asc:
-                ascan_id = str(asc["scan"])
-                a_deadline = time.monotonic() + 180.0
-                while time.monotonic() < a_deadline:
-                    ast = await asyncio.to_thread(
-                        _zap_api_request, zap_url, "/JSON/ascan/view/status/", {"scanId": ascan_id}, api_key, 5.0
-                    )
-                    if ast and int(ast.get("status", 0)) >= 100:
-                        break
-                    await asyncio.sleep(2.0)
+    # A baseline must not submit the target's forms: these are global options of the daemon, put back at the end
+    saved: Dict[str, str] = {}
+    if zap_mode != "full":
+        for view, action, param in (("optionPostForm", "setOptionPostForm", "PostForm"), ("optionProcessForm", "setOptionProcessForm", "ProcessForm")):
+            current = await call(f"/JSON/spider/view/{view}/")
+            done = await call(f"/JSON/spider/action/{action}/", {"Boolean": "false"})
+            if not current or not done or done.get("Result") != "OK":
+                log("ERROR", "[OWASP ZAP API] Impossibile disattivare l'invio dei form nel daemon: baseline non eseguita.")
+                status.degrade("failed", "il daemon ZAP non consente una baseline passiva")
+                return []
+            saved[action] = str(current.get(param, "true")).lower()
 
-        res = await asyncio.to_thread(
-            _zap_api_request, zap_url, "/JSON/core/view/alerts/", {"baseurl": u, "start": "0", "count": "250"}, api_key, 10.0
-        )
-        if res and isinstance(res.get("alerts"), list):
-            parsed = parse_zap_alerts(res["alerts"], fallback_host=u)
-            all_alerts.extend(parsed)
-    return all_alerts
+    findings: List[Dict[str, Any]] = []
+    scanned = 0
+    try:
+        for u in urls:
+            if should_stop and should_stop():
+                status.degrade("partial", "interrotto dall'utente")
+                break
+            # The daemon keeps alerts of earlier scans: without this, fixed issues would be reported again
+            if await call("/JSON/alert/action/deleteAlerts/", {"baseurl": u}) is None:
+                status.degrade("partial", "possibili risultati di scansioni precedenti nel daemon ZAP")
+            log("INFO", f"[OWASP ZAP API] Spider avviato su {u}...")
+            sp = await call("/JSON/spider/action/scan/", {"url": u, "maxChildren": "25"})
+            if not sp or "scan" not in sp:
+                log("WARN", f"[OWASP ZAP API] Spider rifiutato per {u}")
+                status.degrade("partial", f"spider non avviato su {u[:80]}")
+                continue
+            scanned += 1
+            await wait_for("spider", str(sp["scan"]), 180.0, "spider")
+
+            if zap_mode == "full" and not (should_stop and should_stop()):
+                log("INFO", f"[OWASP ZAP API] Active Scan avviato su {u}...")
+                asc = await call("/JSON/ascan/action/scan/", {"url": u, "recurse": "true"})
+                if asc and "scan" in asc:
+                    await wait_for("ascan", str(asc["scan"]), 900.0, "active scan")
+                else:
+                    status.degrade("partial", "active scan non avviato")
+
+            # Passive rules run in the background: read the alerts only when their queue is empty
+            deadline = time.monotonic() + 60.0
+            while time.monotonic() < deadline:
+                left = await call("/JSON/pscan/view/recordsToScan/")
+                if not left or str(left.get("recordsToScan", "0")) == "0":
+                    break
+                await asyncio.sleep(1.0)
+
+            start = 0
+            while start < 10_000:
+                res = await call("/JSON/core/view/alerts/", {"baseurl": u, "start": str(start), "count": "500"}, 30.0)
+                page = res.get("alerts") if res else None
+                if not isinstance(page, list):
+                    status.degrade("partial", "lettura degli alert non riuscita")
+                    break
+                # baseurl is a plain prefix: "http://a.com" also matches "http://a.com.example.org"
+                findings.extend(parse_zap_alerts([a for a in page if isinstance(a, dict) and _in_scope(str(a.get("url") or ""), u)], fallback_host=u))
+                if len(page) < 500:
+                    break
+                start += 500
+    finally:
+        for action, value in saved.items():
+            await call(f"/JSON/spider/action/{action}/", {"Boolean": value})
+    if urls and not scanned and status.status != "failed":
+        status.degrade("failed", "nessun URL analizzato dal daemon ZAP")
+    return findings
+
+
+def _free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _zap_version_tuple(zap_dir: Path) -> Tuple[int, ...]:
+    versions = [
+        tuple(int(x) for x in m.group(1).split("."))
+        for jar in zap_dir.glob("zap-*.jar") if (m := re.match(r"zap-(\d+\.\d+\.\d+)", jar.name))
+    ]
+    return max(versions, default=(0,))
+
+
+def _zap_plan(urls: List[str], full: bool, report_dir: str) -> Dict[str, Any]:
+    """Automation Framework plan (YAML accepts JSON). activeScan is present only in full mode."""
+    jobs: List[Dict[str, Any]] = [{"type": "passiveScan-config", "parameters": {"maxAlertsPerRule": 10, "scanOnlyInScope": True}}]
+    for u in urls:
+        jobs.append({"type": "spider", "parameters": {
+            "context": "target", "url": u, "maxDuration": 3, "maxDepth": 6, "maxChildren": 25, "threadCount": 4,
+            # Submitting forms creates data on the target: only when the user asked for an active scan
+            "postForm": full, "processForm": full,
+        }})
+    jobs.append({"type": "passiveScan-wait", "parameters": {"maxDuration": 5}})
+    if full:
+        jobs.append({"type": "activeScan", "parameters": {
+            "context": "target", "maxRuleDurationInMins": 2, "maxScanDurationInMins": min(60, 10 * len(urls)), "maxAlertsPerRule": 10,
+        }})
+        jobs.append({"type": "passiveScan-wait", "parameters": {"maxDuration": 3}})
+    jobs.append({"type": "report", "parameters": {
+        "template": "traditional-xml", "reportDir": report_dir, "reportFile": "report", "displayReport": False,
+    }})
+    roots = []
+    for u in urls:
+        parts = urllib.parse.urlsplit(u)
+        roots.append(f"{parts.scheme}://{parts.netloc}")
+    return {
+        "env": {
+            "contexts": [{
+                "name": "target",
+                "urls": list(dict.fromkeys(urls)),
+                "includePaths": [f"{re.escape(r)}(?:[/?#].*)?" for r in dict.fromkeys(roots)],
+            }],
+            "parameters": {"failOnError": False, "failOnWarning": False, "progressToStdout": True},
+        },
+        "jobs": jobs,
+    }
+
+
+def _zap_proxy_config(proxy_url: str, zap_dir: Path) -> str:
+    """Properties for -configfile. Raises if this ZAP would ignore them and connect directly."""
+    if _zap_version_tuple(zap_dir) < (2, 12):
+        raise ValueError("versione di ZAP sconosciuta o precedente alla 2.12: impostazioni proxy non garantite")
+    parsed = urllib.parse.urlparse(proxy_url)
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        raise ValueError("ZAP non supporta proxy raggiunti via HTTPS")
+    base = "network.connection.socksProxy" if scheme.startswith("socks5") else "network.connection.httpProxy"
+    props = {"enabled": "true", "host": parsed.hostname or "", "port": str(parsed.port)}
+    if scheme.startswith("socks5"):
+        props.update({"version": "5", "dns": "true"})
+    if parsed.username is not None:
+        props["username"] = urllib.parse.unquote(parsed.username)
+        props["password"] = urllib.parse.unquote(parsed.password or "")
+        if not scheme.startswith("socks5"):
+            props["authEnabled"] = "true"
+
+    def escape(value: str) -> str:  # java.util.Properties
+        return "".join(f"\\{c}" if c in "\\:=#! " else c for c in value)
+
+    return "".join(f"{base}.{k}={escape(v)}\n" for k, v in props.items())
 
 
 async def _run_zap_cli_scan(
@@ -428,78 +567,75 @@ async def _run_zap_cli_scan(
     urls: List[str],
     log: Callable[[str, str], None],
     proxy_url: Optional[str] = None,
+    zap_mode: str = "baseline",
+    should_stop: Optional[Callable[[], bool]] = None,
+    status: Optional[EngineStatus] = None,
 ) -> List[Dict[str, Any]]:
-    all_findings: List[Dict[str, Any]] = []
+    status = status if status is not None else EngineStatus()
     zap_dir = Path(zap_bin).resolve().parent
     zap_jars = sorted(zap_dir.glob("zap-*.jar"), reverse=True)
     java_bin = _find_java_bin(17)
+    full = zap_mode == "full"
 
     env = os.environ.copy()
     if java_bin:
-        java_home = str(Path(java_bin).resolve().parent.parent)
-        env["JAVA_HOME"] = java_home
+        env["JAVA_HOME"] = str(Path(java_bin).resolve().parent.parent)
         env["PATH"] = str(Path(java_bin).resolve().parent) + os.pathsep + env.get("PATH", "")
 
-    proxy_configs: List[str] = []
     validated_proxy = validate_proxy_url(proxy_url) if proxy_url else None
-    if validated_proxy:
-        p_parsed = urllib.parse.urlparse(validated_proxy)
-        p_scheme = p_parsed.scheme.lower()
-        p_host = p_parsed.hostname or ""
-        p_port = p_parsed.port or (8080 if p_scheme in ("http", "https") else 1080)
-        if p_scheme in ("socks5", "socks5h"):
-            proxy_configs.extend([
-                "-config", "connection.socksProxy.enabled=true",
-                "-config", f"connection.socksProxy.host={p_host}",
-                "-config", f"connection.socksProxy.port={p_port}",
-                "-config", "connection.socksProxy.version=5",
-                "-config", "connection.socksProxy.dns=true",
-            ])
-        else:
-            proxy_configs.extend([
-                "-config", "connection.proxyChain.enabled=true",
-                "-config", f"connection.proxyChain.hostName={p_host}",
-                "-config", f"connection.proxyChain.port={p_port}",
-            ])
-        log("INFO", f"[OWASP ZAP CLI] Outbound proxy attivo ({p_scheme}://{p_host}:{p_port}).")
+    if proxy_url and not validated_proxy:
+        raise ValueError("Proxy non valido: scansione ZAP bloccata per prevenire IP leak.")
 
-    cli_timeout = 360.0 if validated_proxy else 240.0
-    for u in urls[:4]:
-        out_xml = BIN_DIR / f"zap_{os.getpid()}_{uuid.uuid4().hex[:8]}.xml"
-        if zap_jars and java_bin:
-            cmd = [java_bin, "-Xmx512m", "-jar", str(zap_jars[0]), "-cmd", *proxy_configs, "-quickurl", u, "-quickout", str(out_xml), "-quickprogress"]
-        else:
-            cmd = [zap_bin, "-cmd", *proxy_configs, "-quickurl", u, "-quickout", str(out_xml), "-quickprogress"]
-
-        log("INFO", f"[OWASP ZAP CLI] Scansione headless su {u}...")
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(zap_dir) if zap_dir.is_dir() else None,
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+    # A home of its own per run: ZAP locks its home, so two scans sharing one would fail, and proxy settings would stick
+    with tempfile.TemporaryDirectory(prefix="urielscan_zap_", ignore_cleanup_errors=True) as tmp:
+        plan_file = Path(tmp) / "plan.yaml"
+        plan_file.write_text(json.dumps(_zap_plan(urls, full, tmp), indent=1), encoding="utf-8")
+        launcher = [java_bin, "-Xmx1g", "-jar", str(zap_jars[0])] if zap_jars and java_bin else [zap_bin]
+        # ZAP opens a local proxy even in -cmd mode and quits if its port (8080) is taken
+        cmd = [*launcher, "-cmd", "-silent", "-host", "127.0.0.1", "-port", str(_free_local_port()), "-dir", str(Path(tmp) / "home")]
+        if validated_proxy:
             try:
-                await asyncio.wait_for(proc.communicate(), timeout=cli_timeout)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.communicate()
-                log("WARN", f"[OWASP ZAP CLI] Timeout su {u} ({int(cli_timeout)}s): processo terminato.")
-                continue
+                props = _zap_proxy_config(validated_proxy, zap_dir)
+            except ValueError as exc:
+                log("WARN", f"[OWASP ZAP CLI] Scansione saltata per prevenire IP leak: {exc}")
+                status.degrade("skipped", str(exc))
+                return []
+            props_file = Path(tmp) / "proxy.properties"
+            props_file.write_text(props, encoding="latin-1", errors="replace")
+            cmd += ["-configfile", str(props_file)]
+            log("INFO", f"[OWASP ZAP CLI] Outbound proxy attivo ({validated_proxy.split('@')[-1]}).")
+        cmd += ["-autorun", str(plan_file)]
 
-            if out_xml.is_file():
-                xml_txt = out_xml.read_text(encoding="utf-8", errors="replace")
-                all_findings.extend(parse_zap_xml(xml_txt, fallback_host=u))
-        except Exception as exc:
-            log("ERROR", f"[OWASP ZAP CLI] Errore su {u}: {exc}")
-        finally:
-            if out_xml.exists():
-                try:
-                    out_xml.unlink()
-                except Exception:
-                    pass
-    return all_findings
+        kind = "attiva (full)" if full else "passiva (baseline)"
+        log("INFO", f"[OWASP ZAP CLI] Scansione {kind} su {len(urls)} URL...")
+        timeout = 420.0 + len(urls) * (200.0 + (600.0 if full else 0.0))
+        timeout = min(timeout * (2 if validated_proxy else 1), 3 * 3600.0)
+        try:
+            res = await run_process(cmd, timeout=timeout, should_stop=should_stop, env=env, cwd=str(zap_dir))
+        except OSError as exc:
+            log("ERROR", f"[OWASP ZAP CLI] Avvio non riuscito: {exc}")
+            status.degrade("failed", f"avvio non riuscito: {exc}")
+            return []
+
+        findings: List[Dict[str, Any]] = []
+        report = next(iter(Path(tmp).glob("report*.xml")), None)
+        if report:
+            findings = parse_zap_xml(report.read_text(encoding="utf-8", errors="replace"), fallback_host=urls[0])
+        if res.stopped:
+            status.degrade("partial", "interrotto dall'utente")
+        elif res.timed_out:
+            log("WARN", f"[OWASP ZAP CLI] Timeout ({int(timeout)}s): processo terminato.")
+            status.degrade("partial" if report else "failed", f"timeout dopo {int(timeout)}s")
+        elif not report:
+            tail = (res.text.strip().splitlines() or [""])[-1] or res.error_tail(300)
+            log("ERROR", f"[OWASP ZAP CLI] Nessun report prodotto (codice {res.returncode}): {tail[:300]}")
+            status.degrade("failed", f"nessun report prodotto: {tail[:200]}")
+        else:
+            problems = [ln.strip() for ln in res.text.splitlines() if re.search(r"Job .*(?:error|failed)|Automation plan failures", ln, re.IGNORECASE)]
+            if problems:
+                log("WARN", f"[OWASP ZAP CLI] {'; '.join(problems)[:400]}")
+                status.degrade("partial", problems[0][:200])
+        return findings
 
 
 async def _ensure_portable_jre() -> Optional[str]:
@@ -529,9 +665,12 @@ async def _ensure_portable_jre() -> Optional[str]:
         if not dl_url:
             return None
 
-    arch_path = BIN_DIR / pkg_name
+    arch_path = BIN_DIR / Path(pkg_name).name
     jre_dir = BIN_DIR / "jre"
-    await stream_download(dl_url, arch_path, timeout=300.0)
+    checksum = str(pkg.get("checksum") or "")
+    if not checksum:
+        raise RuntimeError("No SHA-256 published for the Java runtime: automatic install refused.")
+    await stream_download(dl_url, arch_path, timeout=300.0, expected_sha256=checksum)
     try:
         if pkg_name.lower().endswith(".zip"):
             safe_extract_zip(arch_path, jre_dir)
@@ -570,7 +709,7 @@ async def install_zap() -> Dict[str, Any]:
                 "success": False,
                 "version": "",
                 "path": "",
-                "message": "Failed to provision Java 17+ JRE required by OWASP ZAP.",
+                "message": "Java 17+ is required by OWASP ZAP and could not be downloaded: install it from your system packages, then retry.",
             }
 
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
@@ -589,10 +728,12 @@ async def install_zap() -> Dict[str, Any]:
             tag = release.get("tag_name", "latest")
             assets = release.get("assets", []) or []
             dl_url = None
+            dl_sha256 = ""
             for asset in assets:
                 name = str(asset.get("name", "")).lower()
                 if "crossplatform" in name and name.endswith(".zip"):
                     dl_url = asset.get("browser_download_url")
+                    dl_sha256 = github_asset_sha256(asset)
                     break
             if not dl_url:
                 return {
@@ -604,7 +745,7 @@ async def install_zap() -> Dict[str, Any]:
 
         zap_zip = BIN_DIR / "zap_download.zip"
         zap_dir = BIN_DIR / "zap"
-        await stream_download(dl_url, zap_zip, timeout=360.0)
+        await stream_download(dl_url, zap_zip, timeout=360.0, expected_sha256=dl_sha256)
         try:
             safe_extract_zip(zap_zip, zap_dir)
         finally:
@@ -644,29 +785,49 @@ async def run_zap_scan(
     zap_mode: str = "baseline",
     log_callback: Optional[Callable[[str, str], Any]] = None,
     proxy_url: Optional[str] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    status: Optional[EngineStatus] = None,
 ) -> List[Dict[str, Any]]:
+    """Baseline = crawl links and look at the answers, never attack. Only zap_mode "full" sends attack payloads."""
+    status = status if status is not None else EngineStatus()
+
     def log(level: str, msg: str):
         if log_callback:
             try:
-                res = log_callback(level, msg)
-                if asyncio.iscoroutine(res):
-                    asyncio.create_task(res)
+                log_callback(level, msg)
             except Exception:
                 pass
 
     det = detect_zap()
+    if proxy_url and det["mode"] == "api":
+        # The daemon has its own network settings: our proxy would not apply to it
+        det = _detect_zap_cli()
+        if not det["installed"]:
+            log("WARN", "[OWASP ZAP] Daemon esterno non instradabile nel proxy e CLI assente: scansione saltata per prevenire IP leak.")
+            status.degrade("skipped", "il daemon ZAP non può usare il proxy della scansione")
+            return []
     if not det["installed"]:
         log("WARN", "OWASP ZAP non rilevato (né daemon API su porta 8080 né CLI locale): scansione ZAP saltata.")
+        status.degrade("skipped", "OWASP ZAP non installato")
         return []
 
     urls = _format_web_urls(targets)
     if not urls:
+        status.degrade("skipped", "nessun URL da analizzare")
         return []
+    if len(urls) > _MAX_URLS:
+        log("WARN", f"[OWASP ZAP] {len(urls)} URL: analizzati i primi {_MAX_URLS}.")
+        status.degrade("partial", f"{len(urls) - _MAX_URLS} URL non analizzati")
+        urls = urls[:_MAX_URLS]
 
-    mode = det["mode"]
-    if mode == "api":
-        if proxy_url:
-            log("WARN", "[OWASP ZAP API] Modalità daemon esterno rilevata: preferisco CLI locale o avviso proxy non applicato all'istanza API.")
+    mode = "full" if zap_mode == "full" else "baseline"
+    if det["mode"] == "api":
         api_key = os.getenv("URIELSCAN_ZAP_API_KEY", "").strip()
-        return await _run_zap_api_scan(det["path"], api_key, urls, zap_mode, log)
-    return await _run_zap_cli_scan(det["path"], urls, log, proxy_url=proxy_url)
+        findings = await _run_zap_api_scan(det["path"], api_key, urls, mode, log, should_stop=should_stop, status=status)
+    else:
+        findings = await _run_zap_cli_scan(
+            det["path"], urls, log, proxy_url=proxy_url, zap_mode=mode, should_stop=should_stop, status=status,
+        )
+    status.findings += len(findings)
+    log("INFO" if status.status == "ok" else "WARN", f"[OWASP ZAP] Terminato (esito: {status.status}): {len(findings)} alert.")
+    return findings

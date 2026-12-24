@@ -18,6 +18,26 @@ _CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_
 _EPSS_URL = "https://api.first.org/data/v1/epss"
 _POC_GH_BASE = "https://raw.githubusercontent.com/nomi-sec/PoC-in-GitHub/master"
 
+# NVD allows 5 requests / 30 s without a key, 50 / 30 s with one. A single lock + spacing keeps every concurrent
+# lookup under that limit (otherwise bursts get 403/429 and whole components go unchecked).
+import os as _os
+import threading as _threading
+_NVD_API_KEY = _os.environ.get("NVD_API_KEY", "").strip()
+_NVD_MIN_INTERVAL = 0.7 if _NVD_API_KEY else 6.5
+_NVD_PACE_LOCK = _threading.Lock()
+_NVD_LAST_CALL = [0.0]
+
+
+async def _nvd_throttle() -> None:
+    import time as _time
+    while True:
+        with _NVD_PACE_LOCK:
+            wait = _NVD_LAST_CALL[0] + _NVD_MIN_INTERVAL - _time.monotonic()
+            if wait <= 0:
+                _NVD_LAST_CALL[0] = _time.monotonic()
+                return
+        await asyncio.sleep(wait)
+
 # (vendor, cpe_product, category)
 _CPE_MAP: Dict[str, Tuple[str, str, str]] = {
     "nginx": ("f5", "nginx", "Web Server"),
@@ -80,15 +100,14 @@ _CPE_MAP: Dict[str, Tuple[str, str, str]] = {
     "bind": ("isc", "bind", "DNS Server"),
     "squid": ("squid-cache", "squid", "Proxy Server"),
     "asp.net": ("microsoft", "asp.net", "Web Framework"),
-    "simplehttp": ("python", "python", "Web Server"),
 }
 
 _VERSION_RE = re.compile(r"(\d+(?:\.\d+){1,3}(?:[a-zA-Z0-9._-]*)?)")
-_META_GEN_RE = re.compile(
-    r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']([^"\']{2,100})["\']'
-    r'|<meta[^>]+content=["\']([^"\']{2,100})["\'][^>]+name=["\']generator["\']',
-    re.IGNORECASE,
-)
+# A <meta> tag is matched first with a bounded, '<'/'>'-free body, then its attributes are read: this stays
+# linear, unlike two chained [^>]+ groups which backtrack quadratically on crafted HTML (ReDoS).
+_META_TAG_RE = re.compile(r"<meta\b[^<>]{0,600}>", re.IGNORECASE)
+_META_NAME_GEN_RE = re.compile(r'name\s*=\s*["\']generator["\']', re.IGNORECASE)
+_META_CONTENT_RE = re.compile(r'content\s*=\s*["\']([^"\']{2,100})["\']', re.IGNORECASE)
 _ASSET_RE = re.compile(r'(?:src|href)=["\']([^"\']{3,300})["\']', re.IGNORECASE)
 _CVE_YEAR_RE = re.compile(r"^CVE-(\d{4})-\d+$", re.IGNORECASE)
 
@@ -237,10 +256,11 @@ def _detect_from_html_and_headers(
         _add("Django", "", "Web Framework", "http_cookie")
 
     snippet = (html_text or "")[:120000]
-    for m in _META_GEN_RE.finditer(snippet):
-        gen_val = (m.group(1) or m.group(2) or "").strip()
-        if gen_val:
-            pname, pver = _parse_product_version_token(gen_val)
+    for tag in _META_TAG_RE.finditer(snippet):
+        chunk = tag.group(0)
+        cm = _META_CONTENT_RE.search(chunk)
+        if cm and _META_NAME_GEN_RE.search(chunk):
+            pname, pver = _parse_product_version_token(cm.group(1).strip())
             _add(pname, pver, "CMS", "html_meta")
 
     # Asset URL fingerprinting (script src / link href)
@@ -265,12 +285,14 @@ def _detect_from_html_and_headers(
             ("vue", "Vue.js"),
             ("angular", "Angular"),
         ):
-            if lib_key in low and lib_key not in seen_assets:
-                vm = re.search(rf"{lib_key}[.-]v?(\d+\.\d+(?:\.\d+)?)", low) or re.search(r"[?&]ver=(\d+\.\d+(?:\.\d+)?)", low)
+            # Require the library name as a filename token immediately followed by its version:
+            # "jquery-3.5.1.min.js" counts, "jquery.validate.min.js?ver=1.19" (a plugin) does not.
+            if lib_key not in seen_assets:
+                vm = re.search(rf"(?:^|[/\\._-]){lib_key}[.-]v?(\d+\.\d+(?:\.\d+)?)", low)
                 if vm:
                     seen_assets.add(lib_key)
                     _add(lib_label, vm.group(1), None, "html_asset")
-        wp_plg = re.search(r"/wp-content/plugins/([a-z0-9_-]+)/.*?(?:\?ver=([0-9.]+))?", low)
+        wp_plg = re.search(r"/wp-content/plugins/([a-z0-9_-]+)/[^\"'?]*(?:\?ver=([0-9.]+))?", low)
         if wp_plg:
             plg_name = f"WordPress {wp_plg.group(1)}"
             if plg_name not in seen_assets:
@@ -550,45 +572,69 @@ async def _fetch_nvd_cves(
     name: str,
     version: str,
     cpe: str,
-) -> List[Dict[str, Any]]:
-    query_id = f"nvd:{cpe}" if cpe else f"nvd:kw:{name.lower()}:{version.lower()}"
+) -> Optional[List[Dict[str, Any]]]:
+    """CVEs for a component. Returns None when the component could not be checked (no CPE or NVD unreachable),
+    so the caller can warn instead of silently claiming the component is clean.
+
+    Keyword search is not used: NVD keyword queries on tokens like "HTTP 1.1" return unrelated CVEs. Only an
+    exact CPE match is trusted. The full result set is paged; rows are kept with their CVSS for KEV-aware
+    filtering upstream (a KEV item below 4.0 must not be dropped).
+    """
+    if not (cpe and cpe.startswith("cpe:2.3:")):
+        return None
+    query_id = f"nvd:{cpe}"
     cached = _cache_get(query_id, ttl_hours=24)
     if isinstance(cached, list):
         return cached
 
-    params: Dict[str, str] = {"resultsPerPage": "20"}
-    if cpe and cpe.startswith("cpe:2.3:"):
-        params["cpeName"] = cpe
-    else:
-        params["keywordSearch"] = f"{name} {version}"
-        params["keywordExactMatch"] = ""
+    headers = {"User-Agent": "UrielScan-CVEIntel/1.0"}
+    if _NVD_API_KEY:
+        headers["apiKey"] = _NVD_API_KEY
 
-    try:
-        resp = await client.get(_NVD_URL, params=params, headers={"User-Agent": "UrielScan-CVEIntel/1.0"})
-        # Polite pacing for NVD unauthenticated public rate limit
-        await asyncio.sleep(0.35)
-        if resp.status_code != 200:
-            return []
-        data = resp.json()
-        rows: List[Dict[str, Any]] = []
+    rows: List[Dict[str, Any]] = []
+    start = 0
+    for _page in range(6):  # NVD caps at 2000/page; 6 pages covers any realistic product
+        # isVulnerable: without it NVD also returns CVEs where the product is only the platform something else runs on
+        params = {"cpeName": cpe, "isVulnerable": "", "noRejected": "", "resultsPerPage": "2000", "startIndex": str(start)}
+        data = None
+        for attempt in range(3):
+            await _nvd_throttle()
+            try:
+                resp = await client.get(_NVD_URL, params=params, headers=headers)
+            except httpx.HTTPError:
+                if attempt == 2:
+                    return rows or None
+                continue
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    return rows or None
+                break
+            if resp.status_code in (403, 429, 503) and attempt < 2:
+                await asyncio.sleep(2.0 * (attempt + 1))
+                continue
+            return rows or None  # a 404 on a valid CPE with a version means no CVEs: not None, an empty list
+        if data is None:
+            return rows or None
         for entry in data.get("vulnerabilities") or []:
             cve_obj = entry.get("cve") or {}
             cid = str(cve_obj.get("id") or "").upper()
             if not cid:
                 continue
             cvss, desc = _extract_nvd_cvss_and_desc(cve_obj)
-            if cvss < 4.0:
-                continue
             rows.append({
                 "cve_id": cid,
                 "cvss": round(cvss, 1),
                 "published": str(cve_obj.get("published") or "")[:10],
                 "summary": desc[:400],
             })
-        _cache_set(query_id, rows)
-        return rows
-    except Exception:
-        return []
+        total = int(data.get("totalResults") or 0)
+        start += int(data.get("resultsPerPage") or 0) or len(data.get("vulnerabilities") or [])
+        if start >= total or not data.get("vulnerabilities"):
+            break
+    _cache_set(query_id, rows)
+    return rows
 
 
 async def _fetch_epss_scores(client: httpx.AsyncClient, cve_ids: List[str]) -> Dict[str, float]:
@@ -641,9 +687,11 @@ async def _fetch_poc_links(client: httpx.AsyncClient, cve_id: str, sem: asyncio.
     async with sem:
         try:
             resp = await client.get(url)
-            if resp.status_code != 200:
-                _cache_set(f"poc:{cve_id}", [])
+            if resp.status_code == 404:
+                _cache_set(f"poc:{cve_id}", [])  # genuinely no PoC indexed
                 return []
+            if resp.status_code != 200:
+                return []  # transient (rate limit, 5xx): do not cache a wrong empty result
             arr = resp.json()
             links: List[str] = []
             if isinstance(arr, list):
@@ -718,19 +766,22 @@ async def run_cve_intel_correlation(
 
         all_unique_cves: Set[str] = set()
         group_results: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
+        not_checked: List[str] = []
         for grp in capped_groups:
             nvd_rows = await _fetch_nvd_cves(client, grp["name"], grp["version"], grp["cpe"])
-            if not nvd_rows:
+            if nvd_rows is None:
+                # No usable CPE, or NVD unreachable: say so rather than imply the component is clean
+                not_checked.append(f"{grp['name']} {grp['version']}")
                 continue
             enriched_rows = []
             for r in nvd_rows:
                 cid = r["cve_id"]
                 kev_info = kev_map.get(cid)
-                enriched_rows.append({
-                    **r,
-                    "is_kev": bool(kev_info),
-                    "kev_info": kev_info,
-                })
+                is_kev = bool(kev_info)
+                # Keep a CVE if it scores >= 4.0 OR it is a known-exploited vuln (KEV may carry a low/no CVSS)
+                if r["cvss"] < 4.0 and not is_kev:
+                    continue
+                enriched_rows.append({**r, "is_kev": is_kev, "kev_info": kev_info})
             enriched_rows.sort(
                 key=lambda x: (1 if x["is_kev"] else 0, x["cvss"], x["published"]),
                 reverse=True,
@@ -739,6 +790,10 @@ async def run_cve_intel_correlation(
             for r in top_rows:
                 all_unique_cves.add(r["cve_id"])
             group_results.append((grp, top_rows))
+
+        if not_checked:
+            log("WARN", "[CVE Intel] Componenti non verificabili su NVD (nessun CPE affidabile o NVD non raggiungibile): "
+                + ", ".join(sorted(set(not_checked))[:20]) + ". Verifica manuale consigliata.")
 
         if not all_unique_cves:
             log("INFO", "[CVE Intel] Nessuna CVE critica/rilevante associata alle versioni rilevate.")

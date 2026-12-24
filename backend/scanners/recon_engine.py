@@ -21,7 +21,9 @@ import dns.rdatatype
 import dns.zone
 import httpx
 
-from backend.scanners.archive_utils import safe_extract_tar, safe_extract_zip, stream_download
+from backend.scanners.archive_utils import safe_extract_zip, stream_download
+from backend.scanners.common import safe_get
+from backend.scanners.release_fetch import download_release_asset
 from backend.scanners.tor_engine import to_httpx_proxy_url, validate_proxy_url
 from backend.scanners.wordlists import resolve_wordlist_path
 
@@ -72,25 +74,19 @@ def _run_ver_cmd(cmd: List[str], timeout: float = 5.0) -> str:
         return ""
 
 
-def _pd_asset_match(assets: List[Dict[str, Any]], tool: str) -> Optional[str]:
+def _pd_asset_match(names: List[str], tool: str) -> Optional[str]:
+    """Release asset of a ProjectDiscovery tool for this machine."""
     sys_name = platform.system().lower()
-    machine = platform.machine().lower()
     os_tok = "windows" if sys_name == "windows" else ("macos" if sys_name == "darwin" else "linux")
-    arch_tok = "arm64" if machine in ("arm64", "aarch64") else "amd64"
-
-    for a in assets or []:
-        name = str(a.get("name", ""))
-        low = name.lower()
-        if not low.endswith(".zip"):
-            continue
-        if tool in low and os_tok in low and arch_tok in low:
-            return a.get("browser_download_url")
-    # Fallback to amd64 on Windows/macOS ARM if arm64 build absent
-    if arch_tok == "arm64":
-        for a in assets or []:
-            low = str(a.get("name", "")).lower()
-            if low.endswith(".zip") and tool in low and os_tok in low and "amd64" in low:
-                return a.get("browser_download_url")
+    archs = ["amd64"]
+    if platform.machine().lower() in ("arm64", "aarch64"):
+        # Windows and macOS on ARM also run the amd64 build
+        archs = ["arm64"] if os_tok == "linux" else ["arm64", "amd64"]
+    for arch in archs:
+        for name in names:
+            low = name.lower()
+            if low.startswith(f"{tool}_") and low.endswith(f"_{os_tok}_{arch}.zip"):
+                return name
     return None
 
 
@@ -109,21 +105,7 @@ async def _install_github_zip_tool(
             "message": f"{tool} already installed: {det.get('path')} ({det.get('version')})",
         }
     try:
-        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
-            resp = await client.get(
-                f"https://api.github.com/repos/{repo}/releases/latest",
-                headers={"User-Agent": "UrielScan-Installer/1.0"},
-            )
-            if resp.status_code != 200:
-                return {"success": False, "version": "", "path": "", "message": f"GitHub API HTTP {resp.status_code} for {repo}"}
-            rel = resp.json()
-            dl_url = _pd_asset_match(rel.get("assets", []), tool)
-            if not dl_url:
-                return {"success": False, "version": "", "path": "", "message": f"No matching binary asset found for {tool}"}
-
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        zpath = BIN_DIR / f"{tool}_download.zip"
-        await stream_download(dl_url, zpath, timeout=240.0)
+        _, zpath = await download_release_asset(repo, lambda names: _pd_asset_match(names, tool), dest_dir)
         try:
             safe_extract_zip(zpath, dest_dir)
         finally:
@@ -221,48 +203,17 @@ async def install_feroxbuster() -> Dict[str, Any]:
     sys_name = platform.system().lower()
     machine = platform.machine().lower()
     if sys_name == "windows":
-        wanted = ("x86_64-windows-feroxbuster.exe.zip", "windows-feroxbuster")
-    elif sys_name == "darwin":
-        arch = "aarch64-macos" if machine in ("arm64", "aarch64") else "x86_64-macos"
-        wanted = (f"{arch}-feroxbuster.zip", "macos-feroxbuster")
+        wanted = "x86_64-windows-feroxbuster.exe.zip"
     else:
-        arch = "aarch64-linux" if machine in ("arm64", "aarch64") else "x86_64-linux"
-        wanted = (f"{arch}-feroxbuster.zip", f"{arch}-feroxbuster.tar.gz")
+        arch = "aarch64" if machine in ("arm64", "aarch64") else "x86_64"
+        wanted = f"{arch}-{'macos' if sys_name == 'darwin' else 'linux'}-feroxbuster.zip"
 
     try:
-        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
-            resp = await client.get(
-                "https://api.github.com/repos/epi052/feroxbuster/releases/latest",
-                headers={"User-Agent": "UrielScan-Installer/1.0"},
-            )
-            if resp.status_code != 200:
-                return {"success": False, "version": "", "path": "", "message": f"GitHub API HTTP {resp.status_code} for feroxbuster"}
-            assets = resp.json().get("assets", []) or []
-
-        dl_url = None
-        for token in wanted:
-            for a in assets:
-                name = str(a.get("name", "")).lower()
-                if ".deb." in name:
-                    continue
-                if token in name and (name.endswith(".zip") or name.endswith(".tar.gz")):
-                    dl_url = a.get("browser_download_url")
-                    break
-            if dl_url:
-                break
-
-        if not dl_url:
-            return {"success": False, "version": "", "path": "", "message": "No compatible feroxbuster release asset found."}
-
-        FEROX_DIR.mkdir(parents=True, exist_ok=True)
-        is_tar = dl_url.lower().endswith(".tar.gz")
-        arch_path = BIN_DIR / ("feroxbuster_dl.tar.gz" if is_tar else "feroxbuster_dl.zip")
-        await stream_download(dl_url, arch_path, timeout=240.0)
+        _, arch_path = await download_release_asset(
+            "epi052/feroxbuster", lambda names: wanted if wanted in names else None, FEROX_DIR
+        )
         try:
-            if is_tar:
-                safe_extract_tar(arch_path, FEROX_DIR)
-            else:
-                safe_extract_zip(arch_path, FEROX_DIR)
+            safe_extract_zip(arch_path, FEROX_DIR)
         finally:
             arch_path.unlink(missing_ok=True)
 
@@ -313,7 +264,7 @@ async def install_subzy() -> Dict[str, Any]:
     """Download/update official can-i-take-over-xyz fingerprints DB for cross-platform takeover detection."""
     try:
         SUBZY_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = SUBZY_DIR / ".fingerprints.downloading"
+        tmp = SUBZY_DIR / f".fingerprints.{uuid.uuid4().hex[:8]}"
         await stream_download(FINGERPRINTS_URL, tmp, timeout=60.0)
         data = json.loads(tmp.read_text(encoding="utf-8"))
         if not isinstance(data, list) or len(data) < 10:
@@ -771,29 +722,32 @@ async def run_httpx_probe(
         proxy=httpx_proxy,
         verify=False,
         timeout=httpx.Timeout(10.0 if httpx_proxy else 6.0, connect=6.0),
-        follow_redirects=True,
     ) as client:
         async def _probe_sub(sub: str) -> Optional[Dict[str, Any]]:
             async with sem:
                 candidate_urls = [sub] if sub.startswith(("http://", "https://")) else [f"https://{sub}", f"http://{sub}"]
                 for target_url in candidate_urls:
                     try:
-                        resp = await client.get(target_url, headers={"User-Agent": "UrielScan-LiveProbe/1.0"})
-                        title_m = title_re.search(resp.text[:8000] if resp.text else "")
+                        # Follows redirects on the same host only, and reads a bounded part of the page
+                        resp = await safe_get(client, target_url, max_bytes=256_000, headers={"User-Agent": "UrielScan-LiveProbe/1.0"})
+                        title_m = title_re.search(resp.text[:8000])
                         title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:140] if title_m else ""
                         srv = resp.headers.get("server", "")
                         powered = resp.headers.get("x-powered-by", "")
                         tech = [t for t in (srv, powered) if t]
                         return {
                             "subdomain": sub,
-                            "url": str(resp.url),
-                            "status_code": resp.status_code,
+                            "url": target_url,
+                            "final_url": str(resp.url),
+                            # Still a redirect after safe_get: it leads to another host, outside the scope
+                            "redirected_offsite": 300 <= resp.status < 400 and "location" in resp.headers,
+                            "status_code": resp.status,
                             "title": title,
                             "tech": tech,
                             "webserver": srv[:80],
                             "ip": "",
                             "cname": [],
-                            "content_length": len(resp.content or b""),
+                            "content_length": len(resp.body),
                         }
                     except Exception:
                         continue
@@ -875,7 +829,6 @@ async def run_subzy_takeover_check(
         proxy=httpx_proxy,
         verify=False,
         timeout=httpx.Timeout(8.0, connect=5.0),
-        follow_redirects=True,
     ) as client:
         checked_bodies: Dict[str, Tuple[int, str]] = {}
 
@@ -894,8 +847,8 @@ async def run_subzy_takeover_check(
             async with sem_http:
                 for scheme in ("https", "http"):
                     try:
-                        r = await client.get(f"{scheme}://{sub}")
-                        checked_bodies[sub] = (r.status_code, (r.text or "")[:20000])
+                        r = await safe_get(client, f"{scheme}://{sub}", max_bytes=128_000)
+                        checked_bodies[sub] = (r.status, r.text[:20000])
                         return
                     except Exception:
                         continue

@@ -18,14 +18,14 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
 
-from backend.scanners.archive_utils import safe_extract_tar, stream_download
+from backend.scanners.archive_utils import cached_probe, safe_extract_tar, stream_download
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 BIN_DIR = BASE_DIR / "bin"
 TOR_DIR = BIN_DIR / "tor"
 TOR_DATA_DIR = BASE_DIR / "data" / "tor_data"
 
-TOR_EXPERT_BUNDLE_VERSION = "16.0.1"
+TOR_EXPERT_BUNDLE_VERSION = "16.0.4"
 DEFAULT_TOR_SOCKS_PORT = 19050
 DEFAULT_TOR_CONTROL_PORT = 19051
 
@@ -161,23 +161,18 @@ def detect_tor() -> Dict[str, Any]:
             "proxy_url": f"socks5h://127.0.0.1:{DEFAULT_TOR_SOCKS_PORT}" if running else "",
         }
 
-    version = "Available"
-    try:
-        proc = subprocess.run(
-            [tpath, "--version"],
-            env=_tor_env(tpath),
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+    def _ask_version() -> str:
+        try:
+            proc = subprocess.run(
+                [tpath, "--version"], env=_tor_env(tpath), capture_output=True, text=True, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
         out = (proc.stdout or "") + (proc.stderr or "")
         m = re.search(r"Tor\s+version\s+([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)", out, re.IGNORECASE)
-        if m:
-            version = f"v{m.group(1)}"
-        elif out.strip():
-            version = out.splitlines()[0].strip()[:48]
-    except Exception:
-        pass
+        return f"v{m.group(1)}" if m else (out.splitlines()[0].strip()[:48] if out.strip() else "")
+
+    version = cached_probe("tor", tpath, _ask_version) or "Available"
 
     return {
         "installed": True,
@@ -230,6 +225,19 @@ async def _resolve_latest_tor_bundle_url() -> Tuple[str, str]:
     return pinned_url, fname
 
 
+async def _published_sha256(bundle_url: str, fname: str) -> str:
+    """Digest of the bundle from the checksum list the Tor Project publishes next to it."""
+    sums_url = f"{bundle_url.rsplit('/', 1)[0]}/sha256sums-signed-build.txt"
+    async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+        resp = await client.get(sums_url, headers={"User-Agent": "UrielScan-Installer/1.0"})
+    if resp.status_code == 200:
+        for line in resp.text.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].lstrip("*") == fname:
+                return parts[0].lower()
+    raise RuntimeError(f"No published SHA-256 for {fname}: automatic install refused.")
+
+
 async def install_tor() -> Dict[str, Any]:
     """Download and extract the official Tor Expert Bundle into bin/tor cleanly."""
     det = detect_tor()
@@ -245,7 +253,8 @@ async def install_tor() -> Dict[str, Any]:
     archive_path = BIN_DIR / fname
     try:
         TOR_DIR.mkdir(parents=True, exist_ok=True)
-        await stream_download(dl_url, archive_path, timeout=300.0)
+        digest = await _published_sha256(dl_url, fname)
+        await stream_download(dl_url, archive_path, timeout=300.0, expected_sha256=digest)
         safe_extract_tar(archive_path, TOR_DIR)
     except Exception as exc:
         return {
@@ -361,6 +370,8 @@ def _start_and_wait_tor_sync(
             "Log notice stdout",
             "CircuitBuildTimeout 20",
             "LearnCircuitBuildTimeout 0",
+            # Tor exits by itself if UrielScan is killed, instead of holding the port against the next start
+            f"__OwningControllerProcess {os.getpid()}",
         ]
         geoip, geoip6 = _find_geoip_files()
         if geoip:
@@ -514,7 +525,7 @@ async def get_proxy_exit_ip(proxy_url: str, timeout: float = 15.0) -> Dict[str, 
         async with httpx.AsyncClient(
             proxy=httpx_proxy,
             timeout=httpx.Timeout(timeout, connect=10.0),
-            follow_redirects=True,
+            trust_env=False,
         ) as client:
             try:
                 resp = await client.get("https://check.torproject.org/api/ip")
@@ -548,6 +559,18 @@ async def get_proxy_exit_ip(proxy_url: str, timeout: float = 15.0) -> Dict[str, 
         return {"ok": False, "ip": "", "is_tor": False, "error": f"Proxy connection failed: {exc}"}
 
 
+async def confirm_tor_exit(proxy_url: str, control_port: int = DEFAULT_TOR_CONTROL_PORT, attempts: int = 3) -> Dict[str, Any]:
+    """Ask the Tor Project whether our traffic really leaves from Tor. "ok" only with a positive answer."""
+    info: Dict[str, Any] = {"ok": False, "ip": "", "is_tor": False, "error": "not checked"}
+    for attempt in range(attempts):
+        if attempt:
+            await rotate_tor_circuit(control_port)  # a bad exit node is the usual reason for a failure
+        info = await get_proxy_exit_ip(proxy_url, timeout=20.0)
+        if info.get("ok") and info.get("is_tor"):
+            return info
+    return {**info, "ok": False, "error": info.get("error") or "exit address not recognised as a Tor exit"}
+
+
 async def _read_exact(reader: asyncio.StreamReader, n: int) -> bytes:
     return await reader.readexactly(n)
 
@@ -576,7 +599,9 @@ async def open_proxied_connection(
         raise ValueError("Proxy host and port are required.")
 
     async def _connect_and_handshake() -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-        reader, writer = await asyncio.open_connection(proxy_host, proxy_port)
+        # TLS to the proxy itself from the start: StreamWriter.start_tls needs Python 3.11
+        tls_args = {"ssl": ssl.create_default_context(), "server_hostname": proxy_host} if scheme == "https" else {}
+        reader, writer = await asyncio.open_connection(proxy_host, proxy_port, **tls_args)
         try:
             if scheme in ("socks5", "socks5h"):
                 has_auth = username is not None
@@ -646,13 +671,11 @@ async def open_proxied_connection(
                         7: "Command not supported",
                         8: "Address type not supported",
                     }
-                    raise ConnectionError(f"SOCKS5 CONNECT {host}:{port} failed: {err_map.get(rep, f'code {rep}')}")
+                    # A refusal proves that the host exists: callers tell it apart from silence
+                    error = ConnectionRefusedError if rep == 5 else ConnectionError
+                    raise error(f"SOCKS5 CONNECT {host}:{port} failed: {err_map.get(rep, f'code {rep}')}")
 
             else:
-                if scheme == "https":
-                    p_ctx = ssl.create_default_context()
-                    await writer.start_tls(p_ctx, server_hostname=proxy_host)
-
                 target_authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
                 lines = [f"CONNECT {target_authority} HTTP/1.1", f"Host: {target_authority}"]
                 if username is not None:

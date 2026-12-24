@@ -18,6 +18,15 @@ _GREYNOISE_URL = "https://api.greynoise.io/v3/community/{ip}"
 
 _RISKY_SHODAN_TAGS = {"compromised", "doublepulsar", "eol-os", "malware", "ransomware"}
 _SENSITIVE_PORTS = {22, 23, 445, 3389, 5900, 6379, 9200, 27017}
+# Exposure seen on a CDN/edge IP is the CDN's, not the customer's: don't attribute it to the asset
+_CDN_ORG_HINTS = ("cloudflare", "akamai", "fastly", "incapsula", "imperva", "sucuri", "stackpath",
+                  "cdn77", "bunny", "edgecast", "amazon cloudfront", "cloudfront", "google cloud",
+                  "azure front door", "limelight", "cachefly", "keycdn")
+
+
+def _looks_like_cdn(org: str) -> bool:
+    low = (org or "").lower()
+    return any(h in low for h in _CDN_ORG_HINTS)
 
 
 def _is_public_global_ip(raw: str) -> Optional[str]:
@@ -35,8 +44,13 @@ def _extract_public_ips(
     targets: Union[str, Sequence[str], None],
     hosts_dict: Optional[Dict[str, Any]] = None,
     max_ips: int = 8,
+    resolve_dns: bool = True,
 ) -> List[str]:
-    """Collect unique globally routable IPs from scan targets and discovered hosts."""
+    """Collect unique globally routable IPs from scan targets and discovered hosts.
+
+    When resolve_dns is False (proxy/onion mode), hostnames are not resolved locally: doing so would leak the
+    target through the system resolver, bypassing the proxy. Only literal IPs are then taken from the targets.
+    """
     candidates: List[str] = []
     seen = set()
 
@@ -54,8 +68,11 @@ def _extract_public_ips(
         target_tokens = [str(tok).strip() for tok in (targets or []) if str(tok).strip()]
 
     for target in target_tokens:
-        for ip in resolve_target_ips(target):
-            _add(ip)
+        if resolve_dns:
+            for ip in resolve_target_ips(target):
+                _add(ip)
+        else:
+            _add(_is_public_global_ip(target.split("/")[0].split(":")[0]))
 
     if isinstance(hosts_dict, dict):
         for h_key, h_obj in hosts_dict.items():
@@ -217,8 +234,9 @@ def _build_osint_findings(row: Dict[str, Any]) -> List[Dict[str, Any]]:
             "mitre_technique": "T1584 - Compromise Infrastructure",
         })
 
+    on_cdn = _looks_like_cdn(row.get("org") or "")
     exposed_sensitive = sorted(set(ports) & _SENSITIVE_PORTS)
-    if exposed_sensitive:
+    if exposed_sensitive and not on_cdn:
         findings.append({
             "host": ip,
             "port": exposed_sensitive[0],
@@ -237,7 +255,7 @@ def _build_osint_findings(row: Dict[str, Any]) -> List[Dict[str, Any]]:
             "mitre_technique": "T1133 - External Remote Services",
         })
 
-    if vulns:
+    if vulns and not on_cdn:
         findings.append({
             "host": ip,
             "port": ports[0] if ports else 0,
@@ -265,6 +283,7 @@ async def run_external_osint(
     proxy_url: Optional[str] = None,
     log_callback: Optional[Callable[[str, str], None]] = None,
     max_ips: int = 8,
+    onion_mode: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Enrich public global target IPs via Shodan InternetDB, RIPEstat, and GreyNoise Community."""
     def log(level: str, msg: str) -> None:
@@ -274,7 +293,9 @@ async def run_external_osint(
             except Exception:
                 pass
 
-    public_ips = _extract_public_ips(targets, hosts_dict, max_ips=max_ips)
+    # In proxy/onion mode, resolving names locally would leak the target outside the proxy
+    resolve_dns = not (onion_mode or proxy_url)
+    public_ips = _extract_public_ips(targets, hosts_dict, max_ips=max_ips, resolve_dns=resolve_dns)
     if not public_ips:
         log("INFO", "External OSINT: no public global IPs in scope (RFC1918/loopback skipped).")
         return [], []

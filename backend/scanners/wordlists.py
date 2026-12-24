@@ -1,6 +1,7 @@
 """SecLists preset downloader and custom .txt wordlist manager for Web Recon & Subdomain Enumeration."""
 
 import re
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -11,6 +12,7 @@ PRESET_WORDLISTS_DIR = BASE_DIR / "bin" / "wordlists"
 CUSTOM_WORDLISTS_DIR = BASE_DIR / "data" / "wordlists"
 
 MAX_CUSTOM_WORDLIST_BYTES = 25 * 1024 * 1024  # 25 MB
+MAX_CUSTOM_WORDLISTS_PER_CATEGORY = 50
 _VALID_CATEGORIES = ("dns", "web")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.txt$")
 
@@ -150,8 +152,16 @@ def save_custom_wordlist(category: str, filename: str, content: bytes) -> Dict[s
     dest_path = (dest_dir / safe_name).resolve()
     if dest_path.parent != dest_dir:
         raise ValueError("Path traversal rejected.")
+    if not dest_path.exists() and sum(1 for _ in dest_dir.glob("*.txt")) >= MAX_CUSTOM_WORDLISTS_PER_CATEGORY:
+        raise ValueError(f"Limite di {MAX_CUSTOM_WORDLISTS_PER_CATEGORY} wordlist personalizzate per categoria raggiunto.")
 
-    dest_path.write_text(decoded, encoding="utf-8")
+    # Write to a unique temp name then atomically rename: two concurrent uploads never clash or leave a partial file
+    tmp_path = dest_dir / f".{safe_name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp_path.write_text(decoded, encoding="utf-8")
+        tmp_path.replace(dest_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return {
         "id": f"custom:{safe_name}",
         "name": f"{safe_name} (Custom)",
@@ -207,7 +217,7 @@ async def resolve_wordlist_path(category: str, wordlist_id: Optional[str]) -> Op
     if dest_path.is_file() and dest_path.stat().st_size > 0:
         return dest_path
 
-    tmp_path = dest_dir / f".{preset['filename']}.downloading"
+    tmp_path = dest_dir / f".{preset['filename']}.{uuid.uuid4().hex[:8]}.downloading"
     try:
         await stream_download(preset["url"], tmp_path, timeout=180.0, user_agent="UrielScan-SecLists/1.0")
         tmp_path.replace(dest_path)
