@@ -38,6 +38,9 @@ WorkingDirectory=/opt/UrielScan
 ExecStart=/opt/UrielScan/.venv/bin/python /opt/UrielScan/run.py --no-browser --host 127.0.0.1 --port 8000
 Restart=always
 RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
@@ -113,7 +116,12 @@ curl -i https://scanner.example.com/api/agent/jobs/next
   - Deny all inbound traffic (allow SSH only from internal management subnets if needed).
   - Allow outbound `443/tcp` (HTTPS), `7844/tcp` & `7844/udp` (`cloudflared` QUIC/HTTP2), `53` (DNS), and `123/udp` (NTP).
 - **UrielScan First-Boot Security**:
-  - Immediately change the default `admin` password and enable **2FA TOTP** under **Settings → Security**.
+  - The default `admin` password does not work through the tunnel. Set the first password on the server, as the service user:
+    ```bash
+    cd /opt/UrielScan && sudo -u urielscan .venv/bin/python -m backend.manage set-password admin
+    ```
+  - Enable **2FA TOTP** under **Settings → Security**, and give colleagues their own `analyst` or `viewer` user instead of sharing `admin`.
+  - Keep `--host 127.0.0.1`: the client address used for login limits is taken from Cloudflare's headers only when the connection comes from the local `cloudflared`.
 
 ---
 
