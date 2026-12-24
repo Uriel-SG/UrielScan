@@ -216,8 +216,10 @@ def build_template() -> None:
 
         # Custom Actions (Type 3090 = 2 EXE + 16 installed File + 1024 Deferred + 2048 NoImpersonate SYSTEM)
         # Note: Deferred EXE custom actions expand properties directly inside Target at schedule time (never [CustomActionData]).
-        _exec_sql(db, f"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('CA_InstallProbe', 3090, 'UrielScanProbeExe', {_sql_str('--install-from-msi-data \"msi=[OriginalDatabase];db=[DATABASE];dir=[INSTALLDIR];\"')})")
-        _exec_sql(db, f"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('CA_UninstallProbe', 3090, 'UrielScanProbeExe', {_sql_str('--uninstall-probe \"dir=[INSTALLDIR];\"')})")
+        install_args = '--install-from-msi-data "msi=[OriginalDatabase];db=[DATABASE];dir=[INSTALLDIR];"'
+        _exec_sql(db, f"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('CA_InstallProbe', 3090, 'UrielScanProbeExe', {_sql_str(install_args)})")
+        uninstall_args = '--uninstall-probe "dir=[INSTALLDIR];"'
+        _exec_sql(db, f"INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('CA_UninstallProbe', 3090, 'UrielScanProbeExe', {_sql_str(uninstall_args)})")
 
         # InstallExecuteSequence
         exec_seq = [

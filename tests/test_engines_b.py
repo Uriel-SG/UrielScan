@@ -242,7 +242,7 @@ def test_responder_active_requires_interface():
 
 def test_ai_base_url_ssrf_guard():
     assert ai._resolve_ai_base_url("http://127.0.0.1:11434/v1", "ollama").startswith("http://127.0.0.1")
-    for bad in ("http://169.254.169.254/v1", "http://2130706433/v1", "http://user:pass@host/v1",
+    for bad in ("http://169.254.169.254/v1", "http://2852039166/v1", "http://user:pass@host/v1",
                 "http://host/v1?x=1"):
         with pytest.raises(ValueError):
             ai._resolve_ai_base_url(bad, "ollama")

@@ -1,5 +1,6 @@
 import io
 import platform
+import socket
 import sys
 import time
 import zipfile
@@ -193,13 +194,16 @@ def test_scan_lifecycle_and_loopback_scan():
     orgs = client.get("/api/organizations").json()
     org_id = orgs[0]["id"]
 
-    # Launch native network scan on 127.0.0.1 (scanning standard common ports without restricting to closed ports)
+    # Three listeners of our own: what else is open depends on the machine
+    listeners = [socket.create_server(("127.0.0.1", 0)) for _ in range(3)]
+    ports = [s.getsockname()[1] for s in listeners]
     scan_payload = {
         "org_id": org_id,
         "name": "Localhost Self-Audit Verification",
         "targets": "127.0.0.1",
         "scan_profile": "quick_discovery",
-        "engines": ["native_net"]
+        "engines": ["native_net"],
+        "config": {"ports": ",".join(map(str, ports))}
     }
     resp = client.post("/api/scans", json=scan_payload)
     assert resp.status_code == 201
@@ -223,9 +227,10 @@ def test_scan_lifecycle_and_loopback_scan():
     assert "summary" in details
     assert "hosts" in details
     assert len(details["hosts"]) >= 1
-    # Check open ports >= 3 on localhost (135, 445, 5040 etc.)
     open_ports = details["hosts"][0].get("ports", [])
-    assert len(open_ports) >= 3, f"Expected at least 3 open ports on 127.0.0.1, found {len(open_ports)}: {open_ports}"
+    for listener in listeners:
+        listener.close()
+    assert set(ports) <= {p["port"] for p in open_ports}, open_ports
 
     # Check findings >= 3
     findings_resp = client.get(f"/api/scans/{scan_id}/findings")
