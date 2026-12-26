@@ -156,6 +156,12 @@ Accessible under **Cloud Security → Internal & AD**, UrielScan provides a dedi
 
 Scan only systems you own or have written permission to test. To report a vulnerability in UrielScan itself, see [SECURITY.md](SECURITY.md).
 
+## License
+
+UrielScan is released under the [MIT License](LICENSE).
+
+The external tools it runs (Nmap, Nuclei, OWASP ZAP, Tor, Prowler, NetExec, Responder and others) are separate programs, are not covered by this license, and keep their own terms. Check them before you redistribute those tools or use them commercially.
+
 ## UrielScan Engines
 
 <img width="1125" height="680" alt="image" src="https://github.com/user-attachments/assets/6ed2641d-dc8a-42ab-9b4a-3201bfe68aff" />
