@@ -17,7 +17,7 @@ else
     fi
     PY_BIN="python3"
     echo "[i] .venv non trovato (consigliato: esegui ./install.sh la prima volta)."
-    if ! "$PY_BIN" -c "import fastapi, uvicorn, socksio" >/dev/null 2>&1; then
+    if ! "$PY_BIN" -c "import fastapi, uvicorn, socksio, cryptography, yaml" >/dev/null 2>&1; then
         echo "[*] Dipendenze mancanti: installazione da requirements.txt..."
         "$PY_BIN" -m pip install -r requirements.txt --quiet
     fi

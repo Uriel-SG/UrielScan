@@ -1,10 +1,13 @@
 import io
 import re
 import csv
+import json
 import struct
 import base64
+import hashlib
 import zipfile
-from datetime import datetime
+import urllib.parse
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 from xml.sax.saxutils import escape as xml_escape
@@ -82,6 +85,8 @@ def _sanitize_csv_cell(val: Any) -> Any:
     """Prevents CSV/Excel formula injection (CWE-1236) on cells starting with = + - @ tab CR."""
     if not isinstance(val, str):
         return val
+    # Network banners carry control bytes: the csv module of Python 3.10 refuses NUL, spreadsheets dislike the rest
+    val = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", val)
     stripped = val.lstrip()
     if stripped and stripped[0] in ("=", "+", "-", "@", "\t", "\r"):
         return f"'{val}"
@@ -98,7 +103,6 @@ from reportlab.platypus import (
     Table,
     TableStyle,
     Image as RLImage,
-    PageBreak,
 )
 
 
@@ -125,6 +129,126 @@ def _safe_para_text(text: Any) -> str:
         .replace(">", "&gt;")
         .replace("\n", "<br/>")
     )
+
+
+_ENGINE_STATE_LABELS = {
+    "ok": ("Completed", "Completato"),
+    "partial": ("Partial", "Parziale"),
+    "failed": ("Failed", "Fallito"),
+    "skipped": ("Not run", "Non eseguito"),
+}
+
+
+def engine_coverage_rows(engine_status: Any, is_it: bool) -> List[List[str]]:
+    """What each requested engine really did: [engine, outcome, note]."""
+    rows = []
+    for name, st in (engine_status.items() if isinstance(engine_status, dict) else ()):
+        if isinstance(st, dict):
+            labels = _ENGINE_STATE_LABELS.get(str(st.get("status")), ("Unknown", "Sconosciuto"))
+            rows.append([str(name), labels[int(is_it)], str(st.get("reason") or "-")[:400]])
+    return rows
+
+
+def coverage_warning(engine_status: Any, is_it: bool) -> str:
+    """Sentence for the reader when part of the assessment did not run; empty if everything did."""
+    if not isinstance(engine_status, dict) or all(
+        isinstance(st, dict) and st.get("status") == "ok" for st in engine_status.values()
+    ):
+        return ""
+    return (
+        "ATTENZIONE: scansione incompleta. Alcuni motori non sono stati eseguiti o si sono interrotti: "
+        "l'assenza di vulnerabilità in quelle aree non significa che siano sicure."
+        if is_it else
+        "WARNING: incomplete scan. Some engines did not run or were interrupted: "
+        "no findings in those areas does not mean they are secure."
+    )
+
+
+def format_ports(ports: Any, limit: int = 100) -> str:
+    """'80/tcp, 443/tcp, ... (+N)'. Bounded: one host with thousands of ports must not break the layout."""
+    items = [f"{p.get('port')}/{p.get('protocol', 'tcp')}" for p in (ports or []) if isinstance(p, dict)]
+    extra = f" ... (+{len(items) - limit})" if len(items) > limit else ""
+    return ", ".join(items[:limit]) + extra
+
+
+def _severity_rank(finding: Dict[str, Any]) -> str:
+    sev = str(finding.get("severity") or "info").lower()
+    return "error" if sev in ("critical", "high") else ("warning" if sev == "medium" else "note")
+
+
+def export_scan_results_json(
+    scans_meta: List[Dict[str, Any]],
+    findings: List[Dict[str, Any]],
+    org_map: Dict[int, Dict[str, Any]],
+) -> bytes:
+    """Machine-readable export with a stable schema."""
+    scan_keys = ("id", "name", "org_id", "targets", "scan_profile", "engines", "status", "started_at", "completed_at", "summary", "hosts")
+    return json.dumps(
+        {
+            "schema": "urielscan-export/1",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "scans": [
+                {**{k: s.get(k) for k in scan_keys}, "organization": org_map.get(s.get("org_id"), {}).get("name", "")}
+                for s in scans_meta
+            ],
+            "findings": sort_findings_by_severity(findings),
+        },
+        ensure_ascii=False, indent=2, default=str,
+    ).encode("utf-8")
+
+
+def export_scan_results_sarif(
+    scans_meta: List[Dict[str, Any]],
+    findings: List[Dict[str, Any]],
+    org_map: Dict[int, Dict[str, Any]],
+) -> bytes:
+    """SARIF 2.1.0, readable by GitHub code scanning, DefectDojo, Azure DevOps and most SIEM/ASPM tools."""
+    rules: Dict[str, Dict[str, Any]] = {}
+    results = []
+    for f in sort_findings_by_severity(findings):
+        title = str(f.get("title") or "Finding")
+        rule_id = "US-" + hashlib.sha256(f"{f.get('source_engine')}|{title}".encode("utf-8", "replace")).hexdigest()[:12]
+        rules.setdefault(rule_id, {
+            "id": rule_id,
+            "name": title[:120],
+            "shortDescription": {"text": title},
+            "fullDescription": {"text": str(f.get("description") or title)[:1000]},
+            "help": {"text": str(f.get("remediation") or "-")},
+            "properties": {
+                "security-severity": f"{float(f.get('cvss') or 0):.1f}",
+                "tags": ["security"] + [t.strip() for t in f"{f.get('cwe_id') or ''},{f.get('cve_ids') or ''}".split(",") if t.strip()],
+            },
+        })
+        location = f"{f.get('host') or 'unknown'}{':' + str(f['port']) if f.get('port') else ''}"
+        result: Dict[str, Any] = {
+            "ruleId": rule_id,
+            "level": _severity_rank(f),
+            "message": {"text": f"{title} ({location})"},
+            "locations": [{
+                "physicalLocation": {"artifactLocation": {"uri": urllib.parse.quote(location, safe="/._-")}, "region": {"startLine": 1}},
+                "logicalLocations": [{"fullyQualifiedName": location, "kind": "resource"}],
+            }],
+            "partialFingerprints": {"urielscan/v1": str(f.get("fingerprint") or rule_id)},
+            "properties": {k: f.get(k) for k in ("severity", "cvss", "host", "port", "protocol", "service", "source_engine", "status")},
+        }
+        if f.get("status") == "false_positive":
+            result["suppressions"] = [{"kind": "external", "justification": "Marked as false positive in UrielScan"}]
+        results.append(result)
+    return json.dumps(
+        {
+            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+            "version": "2.1.0",
+            "runs": [{
+                "tool": {"driver": {
+                    "name": "UrielScan",
+                    "informationUri": "https://github.com/Uriel-SG/UrielScan",
+                    "rules": list(rules.values()),
+                }},
+                "results": results,
+            }],
+        },
+        ensure_ascii=False, indent=2, default=str,
+    ).encode("utf-8")
 
 
 def export_scan_results_csv(
@@ -312,6 +436,7 @@ def generate_pdf_document(
     recon_summary: Optional[Dict[str, Any]] = None,
     cloud_posture: Optional[Dict[str, Any]] = None,
     internal_ad: Optional[Dict[str, Any]] = None,
+    engine_status: Optional[Dict[str, Any]] = None,
 ) -> bytes:
     """Generates a structured, printable A4 PDF report/export using ReportLab."""
     findings = sort_findings_by_severity(findings)
@@ -460,6 +585,23 @@ def generate_pdf_document(
     story.append(kpi_table)
     story.append(Spacer(1, 4 * mm))
 
+    warning = coverage_warning(engine_status, is_it)
+    if warning:
+        story.append(Paragraph(f"<b>{_safe_para_text(warning)}</b>", body_style))
+        rows = [["Motore", "Esito", "Note"] if is_it else ["Engine", "Outcome", "Notes"]]
+        rows += [[Paragraph(_safe_para_text(c), small_muted) for c in row] for row in engine_coverage_rows(engine_status, is_it)]
+        coverage_table = Table(rows, colWidths=[35 * mm, 30 * mm, 115 * mm], repeatRows=1)
+        coverage_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#92400e")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTSIZE", (0, 0), (-1, 0), 8),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ]))
+        story.append(Spacer(1, 2 * mm))
+        story.append(coverage_table)
+        story.append(Spacer(1, 4 * mm))
+
     # AI or Standard Template Section
     if include_ai and isinstance(ai_analysis, dict) and (ai_analysis.get("executive_summary") or ai_analysis.get("remediation_plan")):
         story.append(Paragraph("2. Analisi Strategica & Remediation" if is_it else "2. Strategic Analysis & Remediation", h2_style))
@@ -503,8 +645,9 @@ def generate_pdf_document(
         host_rows = [["IP", "Hostname", "OS / Vendor", "Porte Aperte" if is_it else "Open Ports"]]
         no_ports_str = "Nessuna" if is_it else "None"
         na_os_str = "N/D" if is_it else "N/A"
-        for h in hosts[:60]:
-            ports_txt = ", ".join(f"{p.get('port')}/{p.get('protocol', 'tcp')}" for p in h.get("ports", [])) or no_ports_str
+        max_hosts = 500
+        for h in hosts[:max_hosts]:
+            ports_txt = format_ports(h.get("ports")) or no_ports_str
             host_rows.append([
                 Paragraph(_safe_para_text(h.get("ip", "")), small_muted),
                 Paragraph(_safe_para_text(h.get("hostname", "")), small_muted),
@@ -523,6 +666,8 @@ def generate_pdf_document(
             ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
         ]))
         story.append(ht)
+        if len(hosts) > max_hosts:
+            story.append(Paragraph(f"... +{len(hosts) - max_hosts} host", small_muted))
         story.append(Spacer(1, 4 * mm))
 
     # Optional Recon & Attack Surface Intelligence
@@ -786,7 +931,8 @@ def generate_pdf_document(
                     Paragraph(f"<b>Remediation:</b> {_safe_para_text(f.get('remediation'))}", body_style)
                 )
             if include_evidence and f.get("evidence"):
-                story.append(Paragraph(_safe_para_text(str(f.get("evidence"))[:800]), mono_style))
+                evidence = str(f.get("evidence"))
+                story.append(Paragraph(_safe_para_text(evidence[:800] + (" [...]" if len(evidence) > 800 else "")), mono_style))
             story.append(Spacer(1, 3 * mm))
 
     default_footer = "Documento Riservato - UrielScan Purple Team" if is_it else "Confidential Document - UrielScan Purple Team"
@@ -815,6 +961,7 @@ def generate_docx_report(
     recon_summary: Optional[Dict[str, Any]] = None,
     cloud_posture: Optional[Dict[str, Any]] = None,
     internal_ad: Optional[Dict[str, Any]] = None,
+    engine_status: Optional[Dict[str, Any]] = None,
 ) -> bytes:
     """
     Generates an editable OpenXML (.docx) report compatible with Microsoft Word,
@@ -964,6 +1111,14 @@ def generate_docx_report(
     ]))
     body_parts.append(p_xml("", space_after=120))
 
+    warning = coverage_warning(engine_status, is_it)
+    if warning:
+        body_parts.append(p_xml(warning, bold=True, color_hex="92400E"))
+        body_parts.append(table_xml(
+            [["Motore", "Esito", "Note"] if is_it else ["Engine", "Outcome", "Notes"]] + engine_coverage_rows(engine_status, is_it)
+        ))
+        body_parts.append(p_xml("", space_after=120))
+
     # Section 2: Editable Standard Template or AI Analysis
     body_parts.append(heading_xml(
         "2. Analisi & Piano di Remediation (Sezione Modificabile)" if is_it else "2. Analysis & Remediation Plan (Editable Section)",
@@ -1017,7 +1172,7 @@ def generate_docx_report(
             h_rows = [["IP Address", "Hostname", "System / Vendor", "Open Ports"]]
             no_p_str = "None"
         for h in hosts:
-            ports_txt = ", ".join(f"{p.get('port')}/{p.get('protocol', 'tcp')}" for p in h.get("ports", [])) or no_p_str
+            ports_txt = format_ports(h.get("ports"), limit=1000) or no_p_str
             h_rows.append([str(h.get("ip", "")), str(h.get("hostname", "")), str(h.get("os", na_str)), ports_txt])
         body_parts.append(table_xml(h_rows))
         body_parts.append(p_xml("", space_after=120))

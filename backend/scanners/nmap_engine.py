@@ -1,21 +1,26 @@
+import html
 import os
 import re
 import shlex
 import shutil
 import platform
-import ipaddress
 import subprocess
 import asyncio
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Callable, Tuple
+from typing import Dict, Any, List, Optional, Callable, Set, Tuple
 import httpx
 
-from backend.scanners.archive_utils import safe_extract_zip, stream_download
+from backend.scanners.archive_utils import cached_probe, safe_extract_zip, stream_download
+from backend.scanners.common import EngineStatus, expand_group, parse_targets, run_process
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 BIN_DIR = BASE_DIR / "bin"
 BIN_DIR.mkdir(parents=True, exist_ok=True)
+
+UNKNOWN_OS = "Indeterminato / Non rilevato"
+MAX_GROUP_ADDRESSES = 4096  # a /20: larger networks belong in several scans
 
 _SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9.\-:/\[\]]+$")
 _SAFE_NSE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -71,8 +76,8 @@ RISK_PORT_INFO: Dict[int, Dict[str, Any]] = {
     },
     445: {
         "title": "Servizio SMB Microsoft-DS (Porta 445) Esposto",
-        "severity": "high",
-        "cvss": 7.5,
+        "severity": "medium",
+        "cvss": 6.5,
         "cwe_id": "CWE-200",
         "mitre_tactic": "Lateral Movement",
         "mitre_technique": "T1021.002 - SMB/Windows Admin Shares",
@@ -92,7 +97,7 @@ RISK_PORT_INFO: Dict[int, Dict[str, Any]] = {
     21: {
         "title": "Servizio FTP (Porta 21) Esposto in Chiaro",
         "severity": "medium",
-        "cvss": 7.0,
+        "cvss": 6.5,
         "cwe_id": "CWE-319",
         "mitre_tactic": "Initial Access",
         "mitre_technique": "T1078 - Valid Accounts",
@@ -112,8 +117,8 @@ RISK_PORT_INFO: Dict[int, Dict[str, Any]] = {
     3306: {
         "title": "Database MySQL / MariaDB Esposto sulla Rete (Porta 3306)",
         "severity": "medium",
-        "cvss": 7.0,
-        "cwe_id": "CWE-306",
+        "cvss": 6.5,
+        "cwe_id": "CWE-668",
         "mitre_tactic": "Initial Access",
         "mitre_technique": "T1190 - Exploit Public-Facing Application",
         "description": "Il database MySQL/MariaDB accetta connessioni remote sulla porta 3306. Espone il database ad attacchi di password spraying o exploit.",
@@ -122,8 +127,8 @@ RISK_PORT_INFO: Dict[int, Dict[str, Any]] = {
     5432: {
         "title": "Database PostgreSQL Esposto sulla Rete (Porta 5432)",
         "severity": "medium",
-        "cvss": 7.0,
-        "cwe_id": "CWE-306",
+        "cvss": 6.5,
+        "cwe_id": "CWE-668",
         "mitre_tactic": "Initial Access",
         "mitre_technique": "T1190 - Exploit Public-Facing Application",
         "description": "Il server PostgreSQL è raggiungibile sulla porta 5432/TCP.",
@@ -133,7 +138,7 @@ RISK_PORT_INFO: Dict[int, Dict[str, Any]] = {
         "title": "Database In-Memory Redis Esposto (Porta 6379)",
         "severity": "high",
         "cvss": 8.5,
-        "cwe_id": "CWE-306",
+        "cwe_id": "CWE-668",
         "mitre_tactic": "Credential Access",
         "mitre_technique": "T1552 - Unsecured Credentials",
         "description": "Istanza Redis raggiungibile sulla porta 6379. Se non protetta da password robusta, permette dump immediato della memoria e potenziale RCE.",
@@ -143,7 +148,7 @@ RISK_PORT_INFO: Dict[int, Dict[str, Any]] = {
         "title": "Database NoSQL MongoDB Esposto (Porta 27017)",
         "severity": "high",
         "cvss": 7.5,
-        "cwe_id": "CWE-306",
+        "cwe_id": "CWE-668",
         "mitre_tactic": "Credential Access",
         "mitre_technique": "T1552 - Unsecured Credentials",
         "description": "Porta MongoDB 27017 aperta e raggiungibile dall'esterno. Rischio di accesso non autorizzato e data exfiltration.",
@@ -214,17 +219,6 @@ RISK_PORT_INFO: Dict[int, Dict[str, Any]] = {
 
 # Curated catalog of essential Purple Team NSE scripts
 CURATED_NSE_SCRIPTS = [
-    {
-        "id": "http-vuln-cve2021-41773",
-        "name": "Apache Path Traversal & RCE (CVE-2021-41773)",
-        "categories": ["vuln", "exploit"],
-        "severity": "critical",
-        "cvss": 9.8,
-        "cve": "CVE-2021-41773",
-        "description": "Verifica se Apache HTTP Server 2.4.49 è vulnerabile a Path Traversal o RCE tramite caratteri codificati.",
-        "mitre_tactic": "Initial Access",
-        "mitre_technique": "T1190 - Exploit Public-Facing Application"
-    },
     {
         "id": "http-sql-injection",
         "name": "HTTP SQL Injection Detector",
@@ -622,16 +616,15 @@ def detect_nmap() -> Dict[str, Any]:
             "nse_count": 0
         }
 
-    version = "Unknown"
-    try:
-        proc = subprocess.run([nmap_path, "--version"], capture_output=True, text=True, timeout=5)
+    def _ask_version() -> str:
+        try:
+            proc = subprocess.run([nmap_path, "--version"], capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return ""
         m = re.search(r"Nmap version ([0-9\.]+)", proc.stdout)
-        if m:
-            version = m.group(1)
-        else:
-            version = proc.stdout.splitlines()[0] if proc.stdout else "Available"
-    except Exception:
-        pass
+        return m.group(1) if m else (proc.stdout.splitlines()[0] if proc.stdout else "")
+
+    version = cached_probe("nmap", nmap_path, _ask_version) or "Unknown"
 
     # Locate scripts folder
     scripts_dir = ""
@@ -667,20 +660,22 @@ def get_nse_catalog(category: Optional[str] = None, search: Optional[str] = None
 
     # If scripts_dir exists, enrich with filenames not in curated
     if detection["installed"] and detection["scripts_dir"]:
-        sdir = Path(detection["scripts_dir"])
         curated_ids = {item["id"] for item in items}
         try:
-            for f in sdir.glob("*.nse"):
-                script_id = f.stem
+            index = _nse_script_index(detection["scripts_dir"])
+            if index:
+                # Offering a script this Nmap does not have would only produce a scan without it
+                items = [i for i in items if i["id"] in index]
+            for script_id, categories in sorted(index.items()):
                 if script_id not in curated_ids:
                     items.append({
                         "id": script_id,
                         "name": script_id.replace("-", " ").title(),
-                        "categories": ["discovery"],
+                        "categories": categories,
                         "severity": "info",
                         "cvss": 0.0,
                         "cve": "",
-                        "description": f"Script NSE ufficiale Nmap ({f.name}) disponibile sul disco.",
+                        "description": f"Script NSE ufficiale Nmap ({script_id}.nse) disponibile sul disco.",
                         "mitre_tactic": "Discovery",
                         "mitre_technique": "T1046 - Network Service Discovery"
                     })
@@ -706,352 +701,465 @@ def get_nse_catalog(category: Optional[str] = None, search: Optional[str] = None
     }
 
 
+_NSE_CATEGORIES = {
+    "auth", "broadcast", "brute", "default", "discovery", "dos", "exploit", "external",
+    "fuzzer", "intrusive", "malware", "safe", "version", "vuln",
+}
+# Never run unless named by an operator who knows: they can take a service down or guess passwords
+_NSE_BLOCKED_CATEGORIES = {"dos", "brute", "fuzzer"}
+_NSE_CATEGORY_EXPR = {
+    "vuln": "vuln and not (dos or brute or fuzzer)",
+    # broadcast scripts talk to the scanner's own LAN, external ones hand the target to third parties
+    "safe": "safe and not (broadcast or external)",
+    "discovery": "discovery and not (broadcast or external or dos or brute)",
+    "default": "default",
+    "exploit": "exploit and not (dos or brute or fuzzer)",
+    "intrusive": "intrusive and not (dos or brute or fuzzer or exploit)",
+    "auth": "auth and not brute",
+}
+_SLOW_NSE = {"vuln", "safe", "discovery", "intrusive", "exploit"}
+
+
+def _nse_script_index(scripts_dir: str) -> Dict[str, List[str]]:
+    """{script id: categories} of the scripts really installed ({} when the folder is unknown)."""
+    if not scripts_dir:
+        return {}
+    root = Path(scripts_dir)
+    index = {f.stem: ["discovery"] for f in root.glob("*.nse")}
+    try:
+        db_text = (root / "script.db").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return index
+    for name, cats in re.findall(r'filename\s*=\s*"([^"]+)\.nse",\s*categories\s*=\s*\{([^}]*)\}', db_text):
+        if name in index:
+            index[name] = re.findall(r'"([^"]+)"', cats) or index[name]
+    return index
+
+
+def _select_nse(requested: Optional[List[str]], scripts_dir: str) -> Tuple[str, List[str]]:
+    """Build the --script argument. One unknown name makes Nmap quit without scanning, so they are removed here."""
+    index = _nse_script_index(scripts_dir)
+    chosen: List[str] = []
+    dropped: List[str] = []
+    for raw in requested or []:
+        name = str(raw).strip()
+        if name.endswith(".nse"):
+            name = name[:-4]
+        if not name or not _SAFE_NSE_RE.match(name):
+            dropped.append(f"{raw} (nome non valido)")
+        elif name in _NSE_BLOCKED_CATEGORIES or name in ("broadcast", "external", "malware", "version", "all"):
+            dropped.append(f"{name} (categoria non consentita)")
+        elif name in _NSE_CATEGORIES:
+            chosen.append(_NSE_CATEGORY_EXPR.get(name, name))
+        elif index and name not in index:
+            dropped.append(f"{name} (non presente in questa installazione di Nmap)")
+        elif _NSE_BLOCKED_CATEGORIES & set(index.get(name, [])):
+            dropped.append(f"{name} (script DoS/brute force/fuzzing)")
+        else:
+            chosen.append(name)
+    return ",".join(dict.fromkeys(chosen)), dropped
+
+
+def parse_ports(spec: Any) -> List[int]:
+    """"22,80,8000-8010" (or a list) -> sorted unique ports. Raises ValueError. Named presets are not handled here."""
+    items = spec if isinstance(spec, (list, tuple, set)) else re.split(r"[\s,;]+", str(spec or ""))
+    ports: Set[int] = set()
+    for item in items:
+        text = str(item).strip()
+        if not text:
+            continue
+        m = re.fullmatch(r"(\d{1,5})(?:-(\d{1,5}))?", text)
+        if not m:
+            raise ValueError(f"Porta non valida: {text!r}")
+        first, last = int(m.group(1)), int(m.group(2) or m.group(1))
+        if not 1 <= first <= last <= 65535:
+            raise ValueError(f"Intervallo di porte non valido: {text!r}")
+        ports.update(range(first, last + 1))
+    return sorted(ports)
+
+
+def _format_ports(ports: List[int]) -> str:
+    groups: List[List[int]] = []
+    for p in ports:
+        if groups and p == groups[-1][1] + 1:
+            groups[-1][1] = p
+        else:
+            groups.append([p, p])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in groups)
+
+
+def _port_plan(ports: Any) -> Tuple[List[str], int]:
+    """(nmap arguments, number of ports) for the configured selection."""
+    name = str(ports or "top-1000").strip().lower() if not isinstance(ports, (list, tuple, set)) else ""
+    if name == "top-100":
+        return ["-F"], 100
+    if name in ("top-1000", "default"):
+        return [], 1000
+    if name in ("all", "full", "1-65535", "0-65535"):
+        return ["-p", "1-65535"], 65535
+    wanted = parse_ports(ports)
+    if not wanted:
+        return [], 1000
+    return ["-p", _format_ports(wanted)], len(wanted)
+
+
+_PLAIN_FLAGS = {
+    "-sV", "-sC", "-F", "-v", "-vv", "-n", "--open", "--version-light", "--version-all",
+    "--randomize-hosts", "--traceroute", "--reason",
+    "-T0", "-T1", "-T2", "-T3", "-T4", "-T5",
+}
+# Options with a value that the structured fields (ports, scripts, output) already cover
+_VALUE_FLAGS_ELSEWHERE = {"-p", "--top-ports", "--script", "-oX", "-oN", "-oG", "-oA", "-iL"}
+
+
+def _parse_flags(nmap_flags: Any, admin: bool) -> Tuple[List[str], List[str], Dict[str, str]]:
+    """(accepted flags, dropped flags, values of -p/--top-ports/--script found in the string)."""
+    raw_tokens: List[str] = []
+    for item in ([nmap_flags] if isinstance(nmap_flags, str) else list(nmap_flags or [])):
+        try:
+            raw_tokens.extend(shlex.split(str(item)))
+        except ValueError:
+            raw_tokens.extend(str(item).split())
+    if not raw_tokens:
+        raw_tokens = ["-sT", "-sV", "-T4"]
+
+    flags: List[str] = []
+    dropped: List[str] = []
+    embedded: Dict[str, str] = {}
+    scan_type = "-sT"
+    i = 0
+    while i < len(raw_tokens):
+        tok = raw_tokens[i].strip()
+        i += 1
+        if not tok.startswith("-") or tok == "-":
+            continue  # "nmap" itself, or targets repeated in the command preview
+        name, eq, value = tok.partition("=")
+        if name in _VALUE_FLAGS_ELSEWHERE:
+            if not eq and i < len(raw_tokens):
+                value = raw_tokens[i]
+                i += 1
+            embedded[name] = value
+        elif re.fullmatch(r"-p[\d,-]+", tok):
+            embedded["-p"] = tok[2:]
+        elif tok in ("-sS", "-sT"):
+            scan_type = tok if admin else "-sT"
+        elif tok == "-A":
+            flags += ["-sV", "-sC"] + (["-O"] if admin else [])
+        elif tok in ("-O", "-sU"):
+            if admin:
+                flags.append(tok)
+            else:
+                dropped.append(f"{tok} (richiede privilegi Administrator/root)")
+        elif tok in ("-Pn", "-P0", "-PN"):
+            pass  # always added
+        elif tok in _PLAIN_FLAGS:
+            flags.append(tok)
+        else:
+            dropped.append(tok)
+    flags = [f for f in dict.fromkeys(flags) if f != "-F"]  # the port selection decides
+    return [scan_type] + flags, dropped, embedded
+
+
 async def run_nmap_scan(
     targets: str,
-    ports: Optional[str] = None,
+    ports: Optional[Any] = None,
     nmap_flags: Optional[Any] = None,
     nse_scripts: Optional[List[str]] = None,
     log_callback: Optional[Callable[[str, str], Any]] = None,
     onion_mode: bool = False,
     proxy_url: Optional[str] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    status: Optional[EngineStatus] = None,
 ) -> Dict[str, Any]:
+    status = status if status is not None else EngineStatus()
+
+    def log(level: str, msg: str):
+        if log_callback:
+            try:
+                log_callback(level, msg)
+            except Exception:
+                pass
+
     detection = detect_nmap()
     if not detection["installed"]:
         raise RuntimeError("Nmap non è installato sul sistema o non è raggiungibile.")
 
     if onion_mode or proxy_url:
-        # Nmap SYN/Connect port discovery cannot reliably tunnel over SOCKS5/HTTP proxies without risking real-IP leaks.
-        use_torsocks = bool(onion_mode and platform.system() != "Windows" and shutil.which("torsocks"))
-        if not use_torsocks:
-            if log_callback:
-                try:
-                    log_callback("INFO", "[Nmap Engine] Saltato in modalità Onion/Proxy per prevenire DNS/IP leak: port scan eseguito via tunnel SOCKS5 Native Net.")
-                except Exception:
-                    pass
-            return {"hosts": [], "findings": [], "skipped_for_proxy": True}
-
-    def log(level: str, msg: str):
-        if log_callback:
-            try:
-                res = log_callback(level, msg)
-                if asyncio.iscoroutine(res):
-                    asyncio.create_task(res)
-            except Exception:
-                pass
+        # Nmap opens raw/UDP sockets and resolves names by itself: no wrapper makes that leak-proof.
+        log("INFO", "[Nmap Engine] Saltato in modalità Onion/Proxy per prevenire DNS/IP leak: port scan eseguito via tunnel SOCKS5 Native Net.")
+        status.degrade("skipped", "Nmap non può passare da un proxy senza esporre l'IP reale")
+        return {"hosts": [], "findings": [], "skipped_for_proxy": True, "status": status}
 
     admin = is_admin()
-    if not admin:
-        log("INFO", "[Nmap Engine] Processo in esecuzione senza privilegi Administrator/Root.")
+    clean_flags, dropped_flags, embedded = _parse_flags(nmap_flags, admin)
+    if dropped_flags:
+        log("WARN", f"[Nmap Engine] Opzioni non applicate: {', '.join(dropped_flags)}")
 
-    # Parse nmap_flags (which can be a string, a list of strings, or None)
-    raw_tokens: List[str] = []
-    if nmap_flags:
-        if isinstance(nmap_flags, str):
-            raw_tokens = shlex.split(nmap_flags)
-        elif isinstance(nmap_flags, list):
-            for item in nmap_flags:
-                if isinstance(item, str):
-                    raw_tokens.extend(shlex.split(item))
-                else:
-                    raw_tokens.append(str(item))
-    else:
-        raw_tokens = ["-sT", "-sV", "-T4"]
+    if not ports:
+        ports = embedded.get("-p") or {"100": "top-100", "1000": "top-1000"}.get(embedded.get("--top-ports", "")) or "top-1000"
+    port_args, port_count = _port_plan(ports)
 
-    clean_flags: List[str] = []
-    has_syn = False
-    has_connect = False
-    has_pn = False
+    if not nse_scripts and embedded.get("--script"):
+        nse_scripts = embedded["--script"].split(",")
+    script_arg, dropped_nse = _select_nse(nse_scripts, detection.get("scripts_dir", ""))
+    if dropped_nse:
+        log("WARN", f"[Nmap Engine] Script NSE esclusi: {', '.join(dropped_nse)}")
+        if not script_arg:
+            status.degrade("partial", "nessuno degli script NSE richiesti è eseguibile")
 
-    ALLOWED_SINGLE_FLAGS = {"-sV", "-sC", "-sT", "-Pn", "-P0", "-F", "-v", "-vv", "-n", "--open", "--version-light", "--randomize-hosts", "-T0", "-T1", "-T2", "-T3", "-T4", "-T5"}
-    for token in raw_tokens:
-        tok = token.strip()
-        if not tok or tok.lower() in ["nmap", "nmap.exe", "-ox", "-"]:
-            continue
-        if tok == "-sS":
-            has_syn = True
-            if not admin:
-                log("INFO", "[Nmap Engine] Flag -sS convertito in -sT (privilegi Administrator non rilevati).")
-                if "-sT" not in clean_flags:
-                    clean_flags.append("-sT")
-                has_connect = True
-            else:
-                clean_flags.append("-sS")
-        elif tok == "-sT":
-            has_connect = True
-            if "-sT" not in clean_flags:
-                clean_flags.append("-sT")
-        elif tok == "-O":
-            if not admin:
-                log("INFO", "[Nmap Engine] Flag -O rimosso (OS detection richiede privilegi Administrator su Windows).")
-            else:
-                clean_flags.append("-O")
-        elif tok.startswith("-Pn") or tok == "-P0":
-            has_pn = True
-            if "-Pn" not in clean_flags:
-                clean_flags.append("-Pn")
-        elif tok in ALLOWED_SINGLE_FLAGS:
-            if tok not in clean_flags:
-                clean_flags.append(tok)
-
-    if not has_syn and not has_connect:
-        clean_flags.insert(0, "-sT")
-
-    # Always ensure -Pn is present to bypass Windows ICMP firewall blocks
-    if not has_pn:
-        clean_flags.append("-Pn")
-
-    # Target arguments: preserve CIDR (/24) and IP ranges, strip URL schemes/paths/ports safely
-    raw_entries = [t.strip() for t in targets.replace(",", " ").split() if t.strip()]
-    raw_targets: List[str] = []
-    extra_ports: List[str] = []
-    has_subnet_or_range = False
-
-    for entry in raw_entries:
-        if entry.startswith("-"):
-            log("WARN", f"[Nmap Engine] Target non valido ignorato (inizia con '-'): {entry}")
-            continue
-        is_url = bool(re.match(r"^https?://", entry, flags=re.IGNORECASE))
-        cleaned = re.sub(r"^https?://", "", entry, flags=re.IGNORECASE)
-        if is_url:
-            cleaned = cleaned.split("/")[0]
-        else:
-            # Check if "/" is a CIDR prefix (e.g. 192.168.1.0/24) vs URL path
-            if "/" in cleaned:
-                base_part, slash_part = cleaned.split("/", 1)
-                if slash_part.isdigit() and 0 <= int(slash_part) <= 128:
-                    cleaned = f"{base_part}/{slash_part}"
-                    has_subnet_or_range = True
-                else:
-                    cleaned = base_part
-            elif re.match(r"^\d+\.\d+\.\d+\.\d+-\d+$", cleaned):
-                has_subnet_or_range = True
-
-        # Handle IPv6 brackets or host:port without breaking raw IPv6 addresses like ::1
-        is_raw_ipv6 = False
-        try:
-            ipaddress.IPv6Address(cleaned)
-            is_raw_ipv6 = True
-        except Exception:
-            pass
-
-        if ":" in cleaned and not is_raw_ipv6 and "/" not in cleaned:
-            if cleaned.startswith("[") and "]" in cleaned:
-                cleaned = cleaned[1:cleaned.index("]")]
-            else:
-                host_part, port_part = cleaned.rsplit(":", 1)
-                if port_part.isdigit():
-                    extra_ports.append(port_part)
-                    cleaned = host_part
-
-        if not _is_valid_nmap_target(cleaned):
-            log("WARN", f"[Nmap Engine] Target rifiutato dai controlli di sicurezza: {entry}")
-            continue
-        if cleaned and cleaned not in raw_targets:
-            raw_targets.append(cleaned)
-
-    if not raw_targets:
-        raise ValueError("Nessun target specificato per la scansione Nmap.")
+    parsed, rejected = parse_targets(targets)
+    for entry in rejected:
+        log("WARN", f"[Nmap Engine] Target rifiutato dai controlli di sicurezza: {entry}")
+        status.degrade("partial", f"target non valido: {entry[:80]}")
+    if not parsed:
+        raise ValueError("Nessun target valido specificato per la scansione Nmap.")
 
     nmap_bin = detection["path"]
+    explicit = list(dict.fromkeys(t.host for t in parsed if not t.is_group))
+    extra_ports: Dict[str, Set[int]] = {}
+    for t in parsed:
+        if t.port:
+            extra_ports.setdefault(t.host, set()).add(t.port)
 
-    # 2-Stage Smart Subnet Discovery: if scanning a CIDR subnet (/24) or range,
-    # run fast ARP/ICMP Host Discovery (-sn) first so we don't waste 15 minutes port-scanning 240 dead IPs!
-    discovered_hosts_meta: Dict[str, Dict[str, str]] = {}
-    if has_subnet_or_range and not (onion_mode or proxy_url):
-        sn_args = [nmap_bin, "-sn", "-oX", "-", "--"] + raw_targets
-        log("INFO", f"[Nmap Subnet Discovery] Ricerca host attivi sulla rete ({', '.join(raw_targets)})...")
-        try:
-            sn_proc = await asyncio.create_subprocess_exec(
-                *sn_args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
+    # Networks and ranges: look for live hosts first, so that dead addresses do not eat the time budget
+    discovered_hosts_meta: Dict[str, Dict[str, Any]] = {}
+    group_addresses: List[str] = []
+    for t in (t for t in parsed if t.is_group):
+        addresses, omitted = await asyncio.to_thread(expand_group, t, MAX_GROUP_ADDRESSES)
+        if omitted:
+            log("WARN", f"[Nmap Engine] {t.raw}: analizzati i primi {len(addresses)} indirizzi, {omitted} esclusi. Dividi la rete in più scansioni.")
+            status.degrade("partial", f"{t.raw}: {omitted} indirizzi non analizzati")
+        group_addresses.extend(addresses)
+    group_addresses = [a for a in dict.fromkeys(group_addresses) if a not in explicit]
+
+    unconfirmed: Set[str] = set()
+    if group_addresses:
+        log("INFO", f"[Nmap Subnet Discovery] Ricerca host attivi su {len(group_addresses)} indirizzi...")
+        for family in (4, 6):
+            batch = [a for a in group_addresses if (":" in a) == (family == 6)]
+            if not batch:
+                continue
+            args = [nmap_bin] + (["-6"] if family == 6 else []) + ["-sn", "-oX", "-", "-iL", "-"]
+            res = await run_process(
+                args, timeout=120 + len(batch) * 0.5, should_stop=should_stop, input_data="\n".join(batch).encode("ascii"),
             )
-            sn_out, _ = await asyncio.wait_for(sn_proc.communicate(), timeout=120.0)
-            sn_xml = sn_out.decode("utf-8", errors="replace")
-            sn_hosts, _ = parse_nmap_xml(sn_xml, None)
-            if sn_hosts:
-                for sh in sn_hosts:
-                    discovered_hosts_meta[sh["ip"]] = {
-                        "hostname": sh.get("hostname", sh["ip"]),
-                        "os": sh.get("os", "Network Host"),
-                        "mac": sh.get("mac", ""),
-                        "vendor": sh.get("vendor", "")
-                    }
-                live_ips = list(discovered_hosts_meta.keys())
-                log("INFO", f"[Nmap Subnet Discovery] Rilevati {len(live_ips)} host attivi: {', '.join(live_ips)}")
-                raw_targets = live_ips
-            else:
-                log("WARN", "[Nmap Subnet Discovery] Nessun host ha risposto al ping discovery; proseguo sulla subnet.")
-        except Exception as e:
-            log("WARN", f"[Nmap Subnet Discovery] Errore durante discovery preliminare: {str(e)}")
-
-    # If we are scanning multiple hosts (e.g. a LAN subnet), optimize flags so it completes quickly and reliably
-    is_full_port_range = str(ports) in ["all", "1-65535"]
-    if len(raw_targets) > 3 or has_subnet_or_range:
-        # On multi-host LAN scans, heavy -sV and NSE scripts on every port slow down Nmap 10x;
-        # use fast TCP port discovery + service detection light
-        if "-sV" in clean_flags and len(raw_targets) > 5:
-            clean_flags.remove("-sV")
-        if is_full_port_range and len(raw_targets) > 3:
-            # 65,535 ports cannot finish in 25s at 250 pps! Use higher rate & generous timeout
-            if "-sC" in clean_flags:
-                clean_flags.remove("-sC")
-            if "--min-rate" not in clean_flags:
-                clean_flags.extend(["--min-rate", "1500", "--max-retries", "1", "--host-timeout", "180s"])
-            if nse_scripts and len(raw_targets) > 5:
-                log("INFO", "[Nmap Engine] Scansione full-port (-p-) su più host: script NSE limitati per evitare timeout.")
-                nse_scripts = []
+            for sh in parse_nmap_xml(res.text, None)[0]:
+                discovered_hosts_meta[sh["ip"]] = sh
+            if res.timed_out or (res.returncode not in (0, None) and not res.stopped):
+                status.degrade("partial", "ricerca degli host attivi non completata")
+        live_ips = list(discovered_hosts_meta)
+        if live_ips:
+            log("INFO", f"[Nmap Subnet Discovery] Rilevati {len(live_ips)} host attivi: {', '.join(live_ips[:64])}")
+        elif len(group_addresses) <= 256:
+            log("WARN", "[Nmap Subnet Discovery] Nessun host ha risposto al ping discovery; proseguo su tutti gli indirizzi.")
+            live_ips = group_addresses
+            unconfirmed = set(group_addresses)
         else:
-            if "--min-rate" not in clean_flags:
-                clean_flags.extend(["--min-rate", "250", "--max-retries", "1", "--host-timeout", "35s"])
-            if len(raw_targets) > 5 and nse_scripts == ["banner"]:
-                nse_scripts = []
+            log("WARN", "[Nmap Subnet Discovery] Nessun host ha risposto al discovery.")
+            status.degrade("partial", f"nessun host attivo rilevato su {len(group_addresses)} indirizzi")
+        scan_hosts = explicit + live_ips
+    else:
+        scan_hosts = explicit
 
-    args = [nmap_bin, "-oX", "-"]
-    args.extend(clean_flags)
+    if should_stop and should_stop():
+        return {"hosts": [], "findings": [], "status": status}
 
-    # Ports
-    if ports:
-        if ports == "top-100":
-            if "-F" not in args:
-                args.extend(["-F"])
-        elif ports == "top-1000":
-            if len(raw_targets) > 5 and "-F" not in args:
-                args.extend(["-F"])  # Top 100 fast scan when scanning 6+ LAN hosts
-        elif ports in ["all", "1-65535"]:
-            if "-p-" not in args:
-                args.extend(["-p-"])
-        else:
-            port_str = str(ports)
-            for ep in extra_ports:
-                if ep not in port_str.split(","):
-                    port_str += f",{ep}"
-            if "-p" not in args:
-                args.extend(["-p", port_str])
+    # Time budget: proportional to the work, with Nmap giving up on single slow hosts before we give up on Nmap
+    timing = next((f for f in clean_flags if f.startswith("-T")), "-T4")
+    slow = {"-T0": 60, "-T1": 20, "-T2": 5}.get(timing, 1)
+    per_host = 120 if port_count <= 100 else (300 if port_count <= 1000 else 300 + port_count // 50)
+    if "-sU" in clean_flags:
+        per_host += 900
+    if script_arg or "-sC" in clean_flags:
+        per_host += 600 if _SLOW_NSE & {str(s).strip() for s in nse_scripts or []} else 180
+    per_host = min(per_host * slow, 3 * 3600)
+    if slow == 1 and port_count > 1000 and "-sU" not in clean_flags:
+        clean_flags += ["--min-rate", "500"]
+    if len(scan_hosts) > 5 and "-sV" in clean_flags and "--version-all" not in clean_flags:
+        clean_flags.append("--version-light")
+    clean_flags += ["-Pn", "--max-retries", "2", "--host-timeout", f"{int(per_host)}s"]
 
-    # NSE scripts (validated strict identifier characters, no paths/UNC)
-    if nse_scripts and len(nse_scripts) > 0:
-        safe_nse = [str(s).strip() for s in nse_scripts if _SAFE_NSE_RE.match(str(s).strip())]
-        if safe_nse and "--script" not in args:
-            args.extend(["--script", ",".join(safe_nse)])
+    jobs: List[Tuple[List[str], List[str]]] = []
+    for family in (4, 6):
+        batch = [h for h in scan_hosts if (":" in h) == (family == 6)]
+        if batch:
+            jobs.append(((["-6"] if family == 6 else []) + port_args, batch))
+    # host:port written by the user: always checked, even outside the chosen port selection
+    covered = set(parse_ports(port_args[1])) if port_args[:1] == ["-p"] else set()
+    for host, wanted in extra_ports.items():
+        missing = sorted(wanted - covered)
+        if missing:
+            jobs.append(((["-6"] if ":" in host else []) + ["-p", _format_ports(missing)], [host]))
 
-    args.append("--")
-    args.extend(raw_targets)
+    hosts: List[Dict[str, Any]] = []
+    findings: List[Dict[str, Any]] = []
+    raw_xml: List[str] = []
+    commands: List[str] = []
+    for extra, batch in jobs:
+        args = [nmap_bin, "-oX", "-"] + clean_flags + extra
+        if script_arg:
+            args += ["--script", script_arg]
+        args += ["-iL", "-"]
+        cmd_str = " ".join(args)
+        commands.append(cmd_str)
+        log("INFO", f"Avvio esecuzione Nmap su {len(batch)} host: {cmd_str}")
+        total = min(per_host * (1 + (len(batch) - 1) // 16) + 120, 4 * 3600)
+        res = await run_process(args, timeout=total, should_stop=should_stop, input_data="\n".join(batch).encode("ascii"))
+        raw_xml.append(res.text)
+        job_hosts, job_findings = parse_nmap_xml(res.text, log_callback)
+        _merge_hosts(hosts, job_hosts)
+        findings.extend(job_findings)
 
-    if onion_mode and platform.system() != "Windows":
-        torsocks_bin = shutil.which("torsocks")
-        if torsocks_bin:
-            # Force unprivileged TCP connect scan with -Pn -n under torsocks to avoid DNS/SYN leaks
-            safe_args = [a for a in args if a not in ("-sS", "-O", "-A")]
-            if "-sT" not in safe_args:
-                safe_args.insert(1, "-sT")
-            if "-Pn" not in safe_args:
-                safe_args.insert(1, "-Pn")
-            if "-n" not in safe_args:
-                safe_args.insert(1, "-n")
-            args = [torsocks_bin] + safe_args
+        error = _nmap_error(res.text) or (res.error_tail(300) if res.returncode not in (0, None) else "")
+        if res.stopped:
+            status.degrade("partial", "interrotto dall'utente")
+            break
+        if res.timed_out:
+            log("ERROR", f"Timeout globale Nmap raggiunto ({int(total)}s): conservati i risultati degli host già completati.")
+            status.degrade("partial" if job_hosts else "failed", f"timeout dopo {int(total)}s")
+        elif error or res.returncode != 0:
+            log("ERROR", f"Nmap terminato con errore: {error or f'codice {res.returncode}'}")
+            status.degrade("partial" if job_hosts else "failed", error or f"codice di uscita {res.returncode}")
+        for name in re.findall(r'Failed to resolve "?([^"\s]+?)"?\.?(?:\s|$)', res.stderr.decode("utf-8", "replace")):
+            log("WARN", f"[Nmap Engine] Impossibile risolvere {name}")
+            status.degrade("partial" if job_hosts else "failed", f"nome non risolto: {name[:80]}")
 
-    cmd_str = " ".join(args)
-    log("INFO", f"Avvio esecuzione Nmap: {cmd_str}")
+    timed_out_hosts = [h["ip"] for h in hosts if h.get("incomplete")]
+    if timed_out_hosts:
+        log("WARN", f"[Nmap Engine] Tempo massimo per host superato, porte NON verificate: {', '.join(timed_out_hosts[:20])}")
+        status.degrade("partial", f"{len(timed_out_hosts)} host non completati per timeout")
 
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300.0)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.communicate()
-            log("ERROR", "Timeout globale Nmap raggiunto (300s): processo terminato.")
-            return {"hosts": [], "findings": []}
-    except Exception as e:
-        log("ERROR", f"Errore durante l'esecuzione del processo Nmap: {str(e)}")
-        raise
-
-    xml_output = stdout.decode("utf-8", errors="replace")
-    err_output = stderr.decode("utf-8", errors="replace")
-
-    if err_output:
-        log("WARN", f"Messaggio da Nmap stderr: {err_output[:300]}")
-
-    hosts, findings = parse_nmap_xml(xml_output, log_callback)
-
-    # Merge any hosts found in Stage 1 (-sn) that might have timed out in Stage 2
-    existing_ips = {h["ip"]: h for h in hosts}
+    # Discovery data (name, MAC) completes the port scan; addresses nobody answered from are not assets
+    by_ip = {h["ip"]: h for h in hosts}
     for dip, dmeta in discovered_hosts_meta.items():
-        if dip not in existing_ips:
-            hosts.append({
-                "ip": dip,
-                "hostname": dmeta.get("hostname", dip),
-                "os": dmeta.get("os", "Network Host"),
-                "mac": dmeta.get("mac", ""),
-                "vendor": dmeta.get("vendor", ""),
-                "ports": []
-            })
-        else:
-            h_obj = existing_ips[dip]
-            if (not h_obj.get("hostname") or h_obj["hostname"] == dip) and dmeta.get("hostname"):
-                h_obj["hostname"] = dmeta["hostname"]
-            if h_obj.get("os") in [None, "", "Indeterminato / Non rilevato"] and dmeta.get("os"):
-                h_obj["os"] = dmeta["os"]
+        h_obj = by_ip.get(dip)
+        if h_obj is None:
+            hosts.append({**dmeta, "ports": [], "alive": True, "incomplete": True})
+            continue
+        h_obj["alive"] = True
+        if dmeta.get("hostname") not in (None, "", dip) and h_obj.get("hostname") in (None, "", dip):
+            h_obj["hostname"] = dmeta["hostname"]
+        for key in ("mac", "vendor"):
+            h_obj[key] = h_obj.get(key) or dmeta.get(key, "")
+        if h_obj.get("os") in (None, "", UNKNOWN_OS):
+            h_obj["os"] = dmeta.get("os") or UNKNOWN_OS
+    hosts = [h for h in hosts if h.get("alive") or h["ip"] not in unconfirmed]
 
-    # For multi-host/subnet scans, also add an Asset & MAC Inventory finding for hosts with 0 open ports
-    # so every live device (IoT, smart plug, mobile, appliance) appears in the scan findings as well as Host Topology
-    finding_hosts = {f["host"] for f in findings}
     for h in hosts:
-        hip = h["ip"]
-        if hip not in finding_hosts and len(h.get("ports", [])) == 0:
-            hname = h.get("hostname") or hip
-            hos = h.get("os") or "Host Attivo"
-            findings.append({
-                "host": hip,
-                "port": 0,
-                "protocol": "arp/icmp",
-                "service": "host-discovery",
-                "title": f"Asset di Rete Attivo Rilevato: {hname} ({hos})",
-                "severity": "info",
-                "cvss": 0.0,
-                "cve_ids": "",
-                "cwe_id": "CWE-200",
-                "source_engine": "nmap",
-                "description": f"Il dispositivo {hip} ({hname}) ha risposto al discovery ARP/ICMP sulla subnet locale. Tutte le 100 porte TCP standard risultano chiuse o filtrate da firewall.",
-                "evidence": f"IP: {hip}\nHostname: {hname}\nFingerprint Hardware/OS: {hos}\nStato Porte TCP: 100 filtered/closed",
-                "remediation": "Verificare che il dispositivo sia censito nell'inventario degli asset autorizzati (CMDB) e che risieda nella VLAN corretta (es. separazione VLAN IoT/Guest).",
-                "mitre_tactic": "Discovery",
-                "mitre_technique": "T1018 - Remote System Discovery",
-                "ai_insight": f"Dispositivo attivo identificato sulla LAN ({hos})."
-            })
+        if h.get("ports") or h.get("incomplete") or not h.get("alive"):
+            continue
+        hip, hname = h["ip"], h.get("hostname") or h["ip"]
+        hos = h.get("os") or "Host Attivo"
+        findings.append({
+            "host": hip,
+            "port": 0,
+            "protocol": "arp/icmp",
+            "service": "host-discovery",
+            "title": f"Asset di Rete Attivo Rilevato: {hname}",
+            "severity": "info",
+            "cvss": 0.0,
+            "cve_ids": "",
+            "cwe_id": "",
+            "source_engine": "nmap",
+            "description": f"Il dispositivo {hip} ({hname}) è attivo. Nessuna porta aperta tra le {port_count} verificate.",
+            "evidence": f"IP: {hip}\nHostname: {hname}\nFingerprint Hardware/OS: {hos}\nPorte verificate: {port_count}, aperte: 0",
+            "remediation": "Verificare che il dispositivo sia censito nell'inventario degli asset autorizzati (CMDB) e che risieda nella VLAN corretta (es. separazione VLAN IoT/Guest).",
+            "mitre_tactic": "Discovery",
+            "mitre_technique": "T1018 - Remote System Discovery",
+            "ai_insight": f"Dispositivo attivo identificato sulla rete ({hos}).",
+        })
 
-    log("INFO", f"Nmap terminato con successo. Host rilevati: {len(hosts)}, Finding estratti: {len(findings)}")
-
+    status.findings += len(findings)
+    log("INFO" if status.status == "ok" else "WARN", f"Nmap terminato (esito: {status.status}). Host rilevati: {len(hosts)}, Finding estratti: {len(findings)}")
     return {
         "hosts": hosts,
         "findings": findings,
-        "raw_xml": xml_output,
-        "command": cmd_str
+        "raw_xml": "\n".join(raw_xml),
+        "command": " && ".join(commands),
+        "status": status,
     }
 
 
-def parse_nmap_xml(xml_data: str, log_callback: Optional[Callable[[str, str], Any]] = None) -> (List[Dict[str, Any]], List[Dict[str, Any]]):
-    hosts = []
-    findings = []
+def _merge_hosts(into: List[Dict[str, Any]], new: List[Dict[str, Any]]) -> None:
+    known = {h["ip"]: h for h in into}
+    for h in new:
+        cur = known.get(h["ip"])
+        if cur is None:
+            into.append(h)
+            known[h["ip"]] = h
+            continue
+        have = {(p["port"], p["protocol"]) for p in cur["ports"]}
+        cur["ports"] = sorted(cur["ports"] + [p for p in h["ports"] if (p["port"], p["protocol"]) not in have], key=lambda p: p["port"])
+        cur["alive"] = cur.get("alive") or h.get("alive")
+        cur["incomplete"] = cur.get("incomplete") or h.get("incomplete")
+
+
+def _nmap_error(xml_data: str) -> str:
+    """Message Nmap leaves in its XML when it quits (exit="error")."""
+    m = re.search(r'<finished[^>]*\bexit="error"[^>]*\berrormsg="([^"]*)"', xml_data[-20_000:])
+    if not m:
+        return ""
+    return re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()[:300] or "errore non specificato"
+
+
+def _iter_xml_hosts(xml_data: str) -> List[ET.Element]:
+    """Complete <host> elements, including those written before Nmap was interrupted."""
+    parser = ET.XMLPullParser(events=("end",))
+    found: List[ET.Element] = []
+
+    def collect() -> None:
+        for _event, el in parser.read_events():
+            if el.tag == "host":
+                found.append(el)
+
+    try:
+        for start in range(0, len(xml_data), 65536):
+            parser.feed(xml_data[start:start + 65536])
+            collect()
+    except ET.ParseError:
+        try:
+            collect()
+        except ET.ParseError:
+            pass
+    return found
+
+
+def open_port_finding(host: str, port: int, proto: str, service: str, detail: str, engine: str) -> Dict[str, Any]:
+    """Finding for an open port: same wording from every engine, so that they merge."""
+    meta = RISK_PORT_INFO.get(port) if proto == "tcp" else None
+    common = {
+        "host": host, "port": port, "protocol": proto, "service": service, "cve_ids": "",
+        "source_engine": engine, "signature": f"port:{port}/{proto}",
+        "evidence": f"Porta {port}/{proto} aperta.\nServizio: {service}\nProdotto/Banner: {detail or 'Non identificato'}",
+    }
+    if meta:
+        return {**common, **{k: meta[k] for k in (
+            "title", "severity", "cvss", "cwe_id", "description", "remediation", "mitre_tactic", "mitre_technique")},
+            "ai_insight": f"{service} esposto su porta {port}."}
+    return {
+        **common,
+        "title": f"Superficie d'Attacco: Servizio Attivo sulla Porta {port}/{proto.upper()}",
+        "severity": "info",
+        "cvss": 0.0,
+        "cwe_id": "",
+        "description": f"Il servizio '{service}' è in ascolto e accessibile sulla porta {port}/{proto}. Valutare se l'esposizione è necessaria, secondo il principio di minima superficie di attacco.",
+        "remediation": f"Verificare che l'esposizione della porta {port} sia strettamente richiesta e limitarla con regole firewall ai soli IP autorizzati.",
+        "mitre_tactic": "Discovery",
+        "mitre_technique": "T1046 - Network Service Discovery",
+        "ai_insight": f"Servizio attivo ({service}).",
+    }
+
+
+def parse_nmap_xml(xml_data: str, log_callback: Optional[Callable[[str, str], Any]] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    hosts: List[Dict[str, Any]] = []
+    findings: List[Dict[str, Any]] = []
 
     if not xml_data.strip():
         return hosts, findings
 
-    try:
-        root = ET.fromstring(xml_data)
-    except Exception:
-        return hosts, findings
-
-    for host_el in root.findall("host"):
-        # Status
+    for host_el in _iter_xml_hosts(xml_data):
         status_el = host_el.find("status")
-        state = status_el.get("state") if status_el is not None else "unknown"
-        if state != "up":
+        if status_el is None or status_el.get("state") != "up":
             continue
 
         # IP addresses, MAC & hostnames
@@ -1065,218 +1173,303 @@ def parse_nmap_xml(xml_data: str, log_callback: Optional[Callable[[str, str], An
             elif atype == "mac":
                 mac_addr = addr.get("addr", "")
                 mac_vendor = addr.get("vendor", "")
+        if not ip_addr:
+            continue
 
-        hostname = ""
-        hostnames_el = host_el.find("hostnames")
-        if hostnames_el is not None:
-            hn = hostnames_el.find("hostname")
-            if hn is not None:
-                hostname = hn.get("name", "")
+        # The name the user asked for wins over the PTR record
+        names = host_el.findall("hostnames/hostname")
+        named = next((n for n in names if n.get("type") == "user"), names[0] if names else None)
+        hostname = named.get("name", "") if named is not None else ""
 
         # OS detection
-        os_name = "Indeterminato / Non rilevato"
-        os_el = host_el.find("os")
-        if os_el is not None:
-            osmatch = os_el.find("osmatch")
-            if osmatch is not None:
-                os_name = osmatch.get("name", os_name)
+        os_name = UNKNOWN_OS
+        osmatch = host_el.find("os/osmatch")
+        if osmatch is not None:
+            os_name = osmatch.get("name", os_name)
+        if os_name == UNKNOWN_OS and (mac_vendor or mac_addr):
+            os_name = f"{mac_vendor} (MAC: {mac_addr})" if mac_vendor and mac_addr else (mac_vendor or f"MAC: {mac_addr}")
 
-        if os_name == "Indeterminato / Non rilevato" and (mac_vendor or mac_addr):
-            if mac_vendor and mac_addr:
-                os_name = f"{mac_vendor} (MAC: {mac_addr})"
-            elif mac_vendor:
-                os_name = mac_vendor
-            else:
-                os_name = f"MAC: {mac_addr}"
-
-        host_dict = {
-            "ip": ip_addr or "0.0.0.0",
+        host_dict: Dict[str, Any] = {
+            "ip": ip_addr,
             "hostname": hostname or ip_addr,
             "os": os_name,
             "mac": mac_addr,
             "vendor": mac_vendor,
-            "ports": []
+            "ports": [],
         }
+        # With -Pn every address is "up" (reason user-set): only an answer proves that something is there
+        alive = status_el.get("reason") not in ("user-set", None) or any(
+            e.get("state") == "closed" for e in host_el.findall("ports/extraports")
+        )
+        if host_el.get("timedout") == "true":
+            host_dict["incomplete"] = True
 
-        # Ports
-        ports_el = host_el.find("ports")
-        if ports_el is not None:
-            for port_el in ports_el.findall("port"):
-                port_id = int(port_el.get("portid", 0))
-                proto = port_el.get("protocol", "tcp")
+        for port_el in host_el.findall("ports/port"):
+            pst_el = port_el.find("state")
+            pstate = pst_el.get("state") if pst_el is not None else "closed"
+            if pstate in ("open", "closed"):
+                alive = True
+            if pstate != "open":
+                continue
+            port_id = int(port_el.get("portid", 0))
+            proto = port_el.get("protocol", "tcp")
 
-                pst_el = port_el.find("state")
-                pstate = pst_el.get("state") if pst_el is not None else "closed"
-                if pstate != "open":
-                    continue
+            svc_el = port_el.find("service")
+            svc = svc_el.attrib if svc_el is not None else {}
+            svc_name = svc.get("name", "unknown")
+            product, version, extrainfo = svc.get("product", ""), svc.get("version", ""), svc.get("extrainfo", "")
+            cpes = [c.text.strip() for c in svc_el.findall("cpe") if c.text and c.text.strip()] if svc_el is not None else []
+            full_prod = f"{product} {version}".strip()
+            if extrainfo:
+                full_prod += f" ({extrainfo})"
 
-                svc_el = port_el.find("service")
-                svc_name = svc_el.get("name", "unknown") if svc_el is not None else "unknown"
-                product = svc_el.get("product", "") if svc_el is not None else ""
-                version = svc_el.get("version", "") if svc_el is not None else ""
-                extrainfo = svc_el.get("extrainfo", "") if svc_el is not None else ""
-                cpes = [
-                    c.text.strip()
-                    for c in svc_el.findall("cpe")
-                    if c.text and c.text.strip()
-                ] if svc_el is not None else []
+            host_dict["ports"].append({
+                "port": port_id,
+                "protocol": proto,
+                "service": svc_name,
+                "product": full_prod or svc_name,
+                "product_name": product,
+                "version": version,
+                "cpe": cpes,
+                "state": pstate,
+                "tunnel": svc.get("tunnel", ""),
+            })
+            findings.append(open_port_finding(ip_addr, port_id, proto, svc_name, full_prod, "nmap"))
+            for sc_el in port_el.findall("script"):
+                findings.extend(evaluate_nse_script(ip_addr, port_id, proto, svc_name, sc_el))
 
-                full_prod = f"{product} {version}".strip()
-                if extrainfo:
-                    full_prod += f" ({extrainfo})"
+        for sc_el in host_el.findall("hostscript/script"):
+            findings.extend(evaluate_nse_script(ip_addr, 0, "ip", "host", sc_el))
 
-                host_dict["ports"].append({
-                    "port": port_id,
-                    "protocol": proto,
-                    "service": svc_name,
-                    "product": full_prod or svc_name,
-                    "product_name": product,
-                    "version": version,
-                    "cpe": cpes,
-                    "state": pstate
-                })
-
-                # Generate structured finding for EVERY open port detected by Nmap
-                host_target = ip_addr or hostname
-                risk_meta = RISK_PORT_INFO.get(port_id)
-                if risk_meta:
-                    findings.append({
-                        "host": host_target,
-                        "port": port_id,
-                        "protocol": proto,
-                        "service": svc_name,
-                        "title": risk_meta["title"],
-                        "severity": risk_meta["severity"],
-                        "cvss": risk_meta["cvss"],
-                        "cve_ids": "",
-                        "cwe_id": risk_meta["cwe_id"],
-                        "source_engine": "nmap",
-                        "description": risk_meta["description"],
-                        "evidence": f"Porta {port_id}/{proto} aperta rilevata da Nmap.\nServizio: {svc_name}\nProdotto/Versione: {full_prod or 'Non identificato'}",
-                        "remediation": risk_meta["remediation"],
-                        "mitre_tactic": risk_meta["mitre_tactic"],
-                        "mitre_technique": risk_meta["mitre_technique"],
-                        "ai_insight": f"Audit di sicurezza perimetrale Nmap: {svc_name} esposto su porta {port_id}."
-                    })
-                else:
-                    is_web_or_remote = port_id in [80, 443, 8000, 8080, 8443, 22, 3000, 5000]
-                    findings.append({
-                        "host": host_target,
-                        "port": port_id,
-                        "protocol": proto,
-                        "service": svc_name,
-                        "title": f"Superficie d'Attacco: Servizio {svc_name.upper()} Attivo sulla Porta {port_id}/{proto.upper()}",
-                        "severity": "low" if is_web_or_remote else "info",
-                        "cvss": 3.7 if is_web_or_remote else 2.5,
-                        "cve_ids": "",
-                        "cwe_id": "CWE-200",
-                        "source_engine": "nmap",
-                        "description": f"Il servizio '{svc_name}' è in ascolto e accessibile sulla porta {port_id}/{proto}. È opportuno valutare la necessità operativa di tale esposizione in conformità con le policy di minimizzazione della superficie di attacco.",
-                        "evidence": f"Porta {port_id}/{proto} [OPEN]\nServizio: {svc_name}\nBanner/Dettagli: {full_prod or 'N/A'}",
-                        "remediation": f"Verificare che l'esposizione della porta {port_id} sia strettamente richiesta. Configurare opportune regole firewall per limitare gli accessi ai soli IP autorizzati.",
-                        "mitre_tactic": "Discovery",
-                        "mitre_technique": "T1046 - Network Service Discovery",
-                        "ai_insight": f"Rilevato servizio attivo ({svc_name}) tramite discovery Nmap."
-                    })
-
-                # Port-level scripts
-                for sc_el in port_el.findall("script"):
-                    sc_id = sc_el.get("id", "")
-                    sc_out = sc_el.get("output", "").strip()
-                    if sc_out:
-                        f = _create_finding_from_script(
-                            ip_addr or hostname, port_id, proto, svc_name, sc_id, sc_out
-                        )
-                        if f:
-                            findings.append(f)
-
-        # Host-level scripts
-        hostscripts_el = host_el.find("hostscript")
-        if hostscripts_el is not None:
-            for sc_el in hostscripts_el.findall("script"):
-                sc_id = sc_el.get("id", "")
-                sc_out = sc_el.get("output", "").strip()
-                if sc_out:
-                    f = _create_finding_from_script(
-                        ip_addr or hostname, 0, "ip", "host", sc_id, sc_out
-                    )
-                    if f:
-                        findings.append(f)
-
+        host_dict["alive"] = alive
         hosts.append(host_dict)
 
     return hosts, findings
 
 
-def _create_finding_from_script(
-    host: str, port: int, proto: str, svc: str, script_id: str, output: str
-) -> Optional[Dict[str, Any]]:
-    # Extract CVEs
-    cves = list(set(re.findall(r"CVE-\d{4}-\d{4,7}", output, re.IGNORECASE)))
-    cve_str = ", ".join(cves)
+# ---------------------------------------------------------------------
+# NSE output -> findings
+# ---------------------------------------------------------------------
 
-    # Determine severity
-    lower_out = output.lower()
-    severity = "info"
-    cvss = 0.0
+_NSE_NEGATIVE_RE = re.compile(
+    r"^\s*(?:ERROR\b|false\s*$|couldn't find|could not |no reply|not vulnerable|nt_status_|server returned|"
+    r"unable to |failed to |\(?timeout|authentication required|access denied|sorry)", re.IGNORECASE)
+_WEAK_SSH_RE = re.compile(
+    r"\b(diffie-hellman-group1-sha1|diffie-hellman-group-exchange-sha1|ssh-dss|arcfour\w*|3des-cbc|blowfish-cbc|cast128-cbc|hmac-md5\S*)", re.IGNORECASE)
 
-    if any(k in lower_out for k in ["vulnerable", "state: vulnerable", "critical", "remote code execution"]):
-        severity = "critical" if ("rce" in lower_out or "code execution" in lower_out or "ms17-010" in script_id) else "high"
-        cvss = 9.8 if severity == "critical" else 7.8
-    elif any(k in lower_out for k in ["warning", "medium", "weak", "deprecated", "mitm", "relay"]):
-        severity = "medium"
-        cvss = 5.5
-    elif any(k in lower_out for k in ["low", "leak", "disclosure", "unprotected"]):
-        severity = "low"
-        cvss = 3.5
 
-    # If script is in curated, inherit metadata
-    curated_meta = next((s for s in CURATED_NSE_SCRIPTS if s["id"] == script_id), None)
-    if curated_meta and severity == "info" and curated_meta.get("severity") != "info":
-        if "vulnerable" in lower_out or "error" in lower_out or len(output) > 20:
-            severity = curated_meta["severity"]
-            cvss = curated_meta["cvss"]
+def _severity_from_cvss(score: float) -> str:
+    return "critical" if score >= 9 else "high" if score >= 7 else "medium" if score >= 4 else "low" if score > 0 else "info"
 
-    # Don't create spam findings for trivial info if output is empty
-    if severity == "info" and len(output) < 10:
-        return None
 
-    title = f"Nmap NSE [{script_id}] su {host}:{port}"
-    if curated_meta:
-        title = f"{curated_meta['name']} ({script_id})"
+def _elem_text(node: ET.Element, key: str) -> str:
+    el = node.find(f"elem[@key='{key}']")
+    return (el.text or "").strip() if el is not None else ""
 
-    return {
-        "host": host,
-        "port": port,
-        "protocol": proto,
-        "service": svc,
-        "title": title,
-        "severity": severity,
-        "cvss": cvss,
-        "cve_ids": cve_str or (curated_meta.get("cve") if curated_meta else ""),
-        "cwe_id": "CWE-200" if severity in ["low", "info"] else "CWE-20",
-        "source_engine": "nmap",
-        "description": f"Lo script NSE '{script_id}' ha restituito un riscontro durante l'audit del servizio {svc} sulla porta {port}.",
-        "evidence": output[:2000],
-        "remediation": f"Ispezionare la configurazione del servizio {svc} e consultare la documentazione Nmap NSE per lo script {script_id}.",
-        "mitre_tactic": curated_meta["mitre_tactic"] if curated_meta else "Discovery",
-        "mitre_technique": curated_meta["mitre_technique"] if curated_meta else "T1046 - Network Service Discovery",
-        "ai_insight": f"Verificato tramite Nmap NSE {script_id}."
-    }
+
+def evaluate_nse_script(host: str, port: int, proto: str, svc: str, sc_el: ET.Element) -> List[Dict[str, Any]]:
+    """Findings of one NSE script.
+
+    The text is partly written by the scanned host, so severity never comes from words found in it: it comes from
+    the structured state of Nmap's vulnerability library or from a rule about that specific script.
+    """
+    script_id = sc_el.get("id", "")
+    output = (sc_el.get("output") or "").strip()
+    if not output:
+        return []
+    low = output.lower()
+    curated = next((s for s in CURATED_NSE_SCRIPTS if s["id"] == script_id), None)
+
+    def make(severity: str, cvss: float, title: str = "", cves: str = "", description: str = "", remediation: str = "",
+             evidence: str = "", signature: str = "", cwe: str = "") -> Dict[str, Any]:
+        finding = {
+            "host": host,
+            "port": port,
+            "protocol": proto,
+            "service": svc,
+            "title": title or (f"{curated['name']} ({script_id})" if curated else f"Nmap NSE: {script_id}"),
+            "severity": severity,
+            "cvss": cvss,
+            "cve_ids": cves,
+            "cwe_id": cwe,
+            "source_engine": "nmap",
+            "description": description or (curated or {}).get("description") or f"Informazioni raccolte dallo script NSE '{script_id}' sul servizio {svc}.",
+            "evidence": (evidence or output)[:4000],
+            "remediation": remediation or f"Verificare la configurazione del servizio {svc}. Riferimento: https://nmap.org/nsedoc/scripts/{script_id}.html",
+            "mitre_tactic": curated["mitre_tactic"] if curated else "Discovery",
+            "mitre_technique": curated["mitre_technique"] if curated else "T1046 - Network Service Discovery",
+            "ai_insight": f"Rilevato tramite Nmap NSE {script_id}.",
+        }
+        if signature:
+            finding["signature"] = signature
+        return finding
+
+    # 1. Vulnerability library: a table with an explicit state
+    vulns: List[Dict[str, Any]] = []
+    states_seen = False
+    for table in sc_el.iter("table"):
+        state = _elem_text(table, "state").upper()
+        if not state:
+            continue
+        states_seen = True
+        if "NOT VULNERABLE" in state or "VULNERABLE" not in state:
+            continue
+        likely = state.startswith("LIKELY")
+        ids = [e.text or "" for e in table.findall("table[@key='ids']/elem")] + [table.get("key") or ""]
+        cves = ", ".join(sorted({c.upper() for i in ids for c in re.findall(r"CVE-\d{4}-\d{4,7}", i, re.IGNORECASE)}))
+        cves = cves or (curated or {}).get("cve", "")
+        scores = [float(x) for e in table.findall("table[@key='scores']/elem") for x in re.findall(r"\d+(?:\.\d+)?", (e.text or "")[:12])[:1]]
+        cvss = (curated or {}).get("cvss") or (max(scores) if scores else 7.5)
+        cvss = min(10.0, cvss)
+        name = _elem_text(table, "title") or (curated or {}).get("name") or script_id
+        desc = " ".join((e.text or "").strip() for e in table.findall("table[@key='description']/elem"))
+        vulns.append(make(
+            _severity_from_cvss(cvss), cvss, title=f"{name[:200]} ({script_id})", cves=cves,
+            description=(desc or name) + (" Esito probabile: da confermare manualmente." if likely else ""),
+            remediation="Applicare la correzione del produttore e ripetere la verifica.",
+        ))
+    if vulns or states_seen:
+        return vulns
+
+    # 2. Version-based CVE list: one finding per CVE, each with its own score
+    if script_id == "vulners":
+        best: Dict[str, float] = {}
+        for cve, score in re.findall(r"(CVE-\d{4}-\d{4,7})\s+(\d{1,2}(?:\.\d)?)", output, re.IGNORECASE):
+            best[cve.upper()] = max(best.get(cve.upper(), 0.0), min(10.0, float(score)))
+        ranked = sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))
+        return [make(
+            _severity_from_cvss(score), score, title=f"{cve}: versione potenzialmente vulnerabile ({svc})", cves=cve,
+            description=f"La versione dichiarata dal servizio {svc} rientra tra quelle affette da {cve}. Correlazione basata sulla versione: "
+                        "le distribuzioni Linux correggono spesso le vulnerabilità senza cambiare il numero di versione.",
+            remediation="Verificare il livello di patch del pacchetto e aggiornare se necessario.",
+            evidence=f"{cve} (CVSS {score})\nhttps://vulners.com/cve/{cve}",
+        ) for cve, score in ranked[:25]]
+
+    if _NSE_NEGATIVE_RE.match(output):
+        return []
+
+    # 3. Scripts whose output needs reading
+    if script_id == "smb2-security-mode":
+        if "enabled but not required" in low or "signing disabled" in low:
+            return [make("medium", 5.9, title="Firma SMB non obbligatoria (NTLM Relay)", cwe="CWE-347", signature="smb_signing",
+                         remediation="Rendere obbligatoria la firma SMB (RequireSecuritySignature) via GPO.")]
+        return [make("info", 0.0, title="Modalità di sicurezza SMBv2/3")]
+    if script_id == "smb-security-mode":
+        if "message_signing: disabled" in low:
+            return [make("medium", 5.9, title="Firma SMB non obbligatoria (NTLM Relay)", cwe="CWE-347", signature="smb_signing",
+                         remediation="Rendere obbligatoria la firma SMB (RequireSecuritySignature) via GPO.")]
+        return [make("info", 0.0)]
+    if script_id == "smb-protocols":
+        if "smbv1" in low:
+            return [make("high", 8.1, title="Protocollo SMBv1 Abilitato", cwe="CWE-327", signature="smbv1",
+                         description="Il server accetta SMBv1, protocollo obsoleto alla base di EternalBlue/WannaCry.",
+                         remediation="Disabilitare SMBv1 su tutti i sistemi.")]
+        return [make("info", 0.0)]
+    if script_id == "ssl-enum-ciphers":
+        old = [t.get("key", "") for t in sc_el.findall("table") if t.get("key", "").upper() in ("SSLV2", "SSLV3", "TLSV1.0", "TLSV1.1")]
+        out = []
+        if old:
+            out.append(make("medium", 5.9, title="Protocolli TLS/SSL Obsoleti Abilitati", cwe="CWE-326", signature="weak_tls",
+                            cves="CVE-2014-3566" if "SSLV3" in [o.upper() for o in old] else "",
+                            description=f"Il server accetta: {', '.join(old)}.",
+                            remediation="Consentire solo TLS 1.2 e TLS 1.3."))
+        grade = re.search(r"least strength:\s*([A-F])", output)
+        if grade and grade.group(1) >= "C":
+            out.append(make("medium", 5.3, title="Cipher Suite TLS Deboli Abilitate", cwe="CWE-326", signature="weak_ciphers",
+                            remediation="Disabilitare le cipher suite con voto C o inferiore (3DES, RC4, export, NULL).",
+                            description=f"La cipher suite più debole accettata ha voto {grade.group(1)}."))
+        return out or [make("info", 0.0)]
+    if script_id == "ssl-cert":
+        m = re.search(r"Not valid after:\s*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", output)
+        if m and datetime.fromisoformat(m.group(1)).replace(tzinfo=timezone.utc) < datetime.now(timezone.utc):
+            return [make("medium", 6.5, title="Certificato TLS Scaduto", cwe="CWE-298", signature="cert_expired",
+                         remediation="Rinnovare il certificato e automatizzarne il rinnovo.")]
+        return [make("info", 0.0)]
+    if script_id == "http-methods":
+        m = re.search(r"Potentially risky methods:\s*(.+)", output)
+        risky = {x.upper() for x in m.group(1).split()} & {"PUT", "DELETE", "TRACE", "CONNECT"} if m else set()
+        if risky:
+            return [make("low", 3.7, title="Metodi HTTP Potenzialmente Pericolosi Dichiarati", cwe="CWE-650",
+                         description=f"Il server dichiara: {', '.join(sorted(risky))}. La sola dichiarazione non prova che siano utilizzabili.",
+                         remediation="Disabilitare i metodi non necessari.")]
+        return [make("info", 0.0, title="Metodi HTTP Supportati")]
+    if script_id == "ftp-anon":
+        if "anonymous ftp login allowed" in low:
+            writable = "[nse: writeable]" in low
+            return [make("high" if writable else "medium", 8.2 if writable else 5.3, title="Accesso FTP Anonimo Consentito",
+                         cwe="CWE-306", signature="ftp_anonymous", remediation="Disabilitare l'accesso anonimo.")]
+        return []
+    if script_id == "redis-info":
+        if re.search(r"^\s*(Version|Operating System|redis_version)\s*:", output, re.MULTILINE):
+            return [make("critical", 9.8, title="Database Redis Accessibile Senza Autenticazione", cwe="CWE-306", signature="port:6379/tcp" if port == 6379 else "redis_noauth",
+                         remediation="Impostare requirepass/ACL e limitare il bind a 127.0.0.1.")]
+        return []
+    if script_id == "mongodb-databases":
+        if "totalsize" in low or "sizeondisk" in low:
+            return [make("critical", 9.8, title="Database MongoDB Accessibile Senza Autenticazione", cwe="CWE-306", signature="port:27017/tcp" if port == 27017 else "mongodb_noauth",
+                         remediation="Abilitare security.authorization e limitare l'accesso di rete.")]
+        return [make("info", 0.0)]
+    if script_id in ("mysql-empty-password", "ms-sql-empty-password"):
+        if "empty password" in low or "login success" in low:
+            return [make("critical", 9.8, cwe="CWE-521", remediation="Impostare subito una password per gli account indicati.")]
+        return []
+    if script_id == "dns-recursion":
+        return [make("medium", 5.3, cwe="CWE-406", remediation="Consentire la ricorsione solo ai client interni.")] if "appears to be enabled" in low else []
+    if script_id == "dns-zone-transfer":
+        return [make("medium", 5.3, cwe="CWE-200", remediation="Limitare AXFR ai server DNS secondari.")] if re.search(r"\bSOA\b", output) else []
+    if script_id == "rdp-enum-encryption":
+        if "native rdp: success" in low or "rdp encryption level: low" in low or "ssl: success" in low:
+            return [make("medium", 5.0, title="RDP Accetta Connessioni Senza NLA", cwe="CWE-287", remediation="Rendere obbligatoria la Network Level Authentication.")]
+        return [make("info", 0.0)]
+    if script_id == "ssh-auth-methods":
+        if re.search(r"^\s*(?:\|_?\s*)?(password|keyboard-interactive)\s*$", output, re.MULTILINE):
+            return [make("low", 3.7, title="SSH Accetta l'Autenticazione con Password", cwe="CWE-307", remediation="Usare solo chiavi pubbliche.")]
+        return [make("info", 0.0)]
+    if script_id == "ssh2-enum-algos":
+        weak = sorted({w.lower() for w in _WEAK_SSH_RE.findall(output)})
+        if weak:
+            return [make("low", 3.7, title="Algoritmi SSH Obsoleti Abilitati", cwe="CWE-327", description=f"Algoritmi deboli offerti: {', '.join(weak)}.",
+                         remediation="Rimuovere gli algoritmi indicati da sshd_config.")]
+        return [make("info", 0.0)]
+    if script_id == "smb-enum-shares":
+        shares = [s for s in re.split(r"\n(?=\s*\\\\)", output) if re.search(r"Anonymous access:\s*READ", s) and "IPC$" not in s.split("\n")[0].upper()]
+        if shares:
+            writable = any(re.search(r"Anonymous access:\s*READ/WRITE", s) for s in shares)
+            return [make("high" if writable else "medium", 8.2 if writable else 5.3, title="Condivisioni SMB Accessibili in Anonimo", cwe="CWE-306",
+                         evidence="\n".join(shares), remediation="Rimuovere l'accesso anonimo/Guest dalle condivisioni.")]
+        return [make("info", 0.0)]
+    if script_id in ("http-sql-injection", "http-stored-xss", "http-dombased-xss", "http-csrf", "ftp-vsftpd-backdoor"):
+        severity, cvss = (curated["severity"], curated["cvss"]) if curated else ("medium", 6.1)
+        note = "Riscontro euristico dello script: confermare manualmente prima di considerarlo una vulnerabilità."
+        if script_id in ("http-csrf", "http-sql-injection"):
+            severity, cvss = "medium" if script_id == "http-sql-injection" else "low", 5.3 if script_id == "http-sql-injection" else 3.5
+        return [make(severity, cvss, description=f"{(curated or {}).get('description', '')} {note}".strip())]
+
+    if "vuln" in script_id and re.search(r"(?<!NOT )\bVULNERABLE\b", output):
+        return [make("medium", 5.0, cves=(curated or {}).get("cve", ""), description="Lo script segnala una possibile vulnerabilità in forma testuale: confermare manualmente.")]
+
+    # 4. Everything else is information
+    return [make("info", 0.0)] if len(output) >= 10 else []
 
 
 async def _run_install_cmd(cmd: List[str], timeout: float = 180.0) -> Tuple[int, str]:
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        out = ((stdout or b"") + b"\n" + (stderr or b"")).decode("utf-8", errors="replace").strip()
-        return proc.returncode or 0, out
-    except Exception as exc:
+        res = await run_process(cmd, timeout=timeout)
+    except OSError as exc:
         return 1, str(exc)
+    out = f"{res.text}\n{res.error_tail(2000)}".strip()
+    return (1 if res.timed_out or res.returncode is None else res.returncode), out
+
+
+async def _nmap_zip_sha256(zip_filename: str) -> str:
+    """SHA256 from the digest file nmap.org publishes for each release."""
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+        resp = await client.get(f"https://nmap.org/dist/sigs/{zip_filename}.digest.txt", headers={"User-Agent": "UrielScan-Installer/1.0"})
+    m = re.search(r"SHA256 = ([0-9A-Fa-f\s]{64,120}?)(?=\n\S|\Z)", resp.text) if resp.status_code == 200 else None
+    digest = re.sub(r"\s+", "", m.group(1)).lower() if m else ""
+    if len(digest) != 64:
+        raise RuntimeError(f"No published SHA-256 for {zip_filename}: automatic install refused.")
+    return digest
 
 
 async def install_nmap() -> Dict[str, Any]:
@@ -1317,7 +1510,10 @@ async def install_nmap() -> Dict[str, Any]:
                 async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
                     resp = await client.get(dist_url, headers={"User-Agent": "UrielScan-Installer/1.0"})
                     if resp.status_code == 200:
-                        matches = sorted(set(re.findall(r"nmap-[0-9.]+-win32\.zip", resp.text)))
+                        matches = sorted(
+                            set(re.findall(r"nmap-[0-9.]+-win32\.zip", resp.text)),
+                            key=lambda n: [int(x) for x in re.findall(r"\d+", n.split("-")[1])],
+                        )
                         if matches:
                             zip_filename = matches[-1]
             except Exception:
@@ -1325,7 +1521,9 @@ async def install_nmap() -> Dict[str, Any]:
 
             zip_path = BIN_DIR / "nmap_download.zip"
             nmap_dest = BIN_DIR / "nmap"
-            await stream_download(f"{dist_url}{zip_filename}", zip_path, timeout=240.0)
+            await stream_download(
+                f"{dist_url}{zip_filename}", zip_path, timeout=240.0, expected_sha256=await _nmap_zip_sha256(zip_filename),
+            )
             try:
                 safe_extract_zip(zip_path, nmap_dest)
             finally:

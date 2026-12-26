@@ -1,12 +1,16 @@
 import os
+import re
 import json
+import time
 import sqlite3
 import base64
 import secrets
 import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Iterable, List, Optional
+
+from backend.crypto import open_value, seal_value
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -16,6 +20,12 @@ DB_PATH = Path(os.environ["URIELSCAN_DB_PATH"]) if os.environ.get("URIELSCAN_DB_
 # Ensure directories exist
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# Settings that are secrets: encrypted at rest, never returned by the API
+SECRET_SETTINGS = {"ai_api_key", "notify_webhook_url"}
+FINDING_STATUSES = {"open", "in_progress", "resolved", "false_positive"}
+SEVERITIES = ("critical", "high", "medium", "low", "info")
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -226,23 +236,69 @@ def init_db() -> None:
         updated_at TEXT NOT NULL,
         FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS revoked_tokens (
+        jti TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL,
+        username TEXT NOT NULL DEFAULT '',
+        client_ip TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        status INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_findings_scan ON findings(scan_id);
+    CREATE INDEX IF NOT EXISTS idx_findings_org ON findings(org_id);
+    CREATE INDEX IF NOT EXISTS idx_scans_org ON scans(org_id);
+    CREATE INDEX IF NOT EXISTS idx_scans_status ON scans(status);
     """)
 
     conn.commit()
 
-    # Safe migration for agent_id on scans table
-    cursor.execute("PRAGMA table_info(scans);")
-    columns = [col[1] for col in cursor.fetchall()]
-    if "agent_id" not in columns:
-        cursor.execute("ALTER TABLE scans ADD COLUMN agent_id INTEGER;")
-        conn.commit()
+    # Additive migrations for databases created by earlier releases
+    for table, column, ddl in (
+        ("scans", "agent_id", "INTEGER"),
+        ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
+        ("users", "token_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("users", "totp_last_step", "INTEGER NOT NULL DEFAULT 0"),
+        ("users", "disabled", "INTEGER NOT NULL DEFAULT 0"),
+        ("users", "last_login", "TEXT DEFAULT ''"),
+        ("schedules", "day_of_month", "INTEGER NOT NULL DEFAULT 1"),
+        ("findings", "fingerprint", "TEXT NOT NULL DEFAULT ''"),
+        ("findings", "first_seen_at", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        existing = {col[1] for col in cursor.execute(f"PRAGMA table_info({table});").fetchall()}
+        if column not in existing:
+            cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl};")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_findings_fingerprint ON findings(org_id, fingerprint);")
+    conn.commit()
 
-    # Safe migration for must_change_password on users table
-    cursor.execute("PRAGMA table_info(users);")
-    user_cols = [col[1] for col in cursor.fetchall()]
-    if "must_change_password" not in user_cols:
-        cursor.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;")
-        conn.commit()
+    # Fingerprint findings stored before fingerprints existed, so triage and diffs cover past scans too
+    stale = cursor.execute(
+        "SELECT id, host, port, protocol, title, cve_ids, created_at FROM findings WHERE fingerprint = '';"
+    ).fetchall()
+    cursor.executemany(
+        "UPDATE findings SET fingerprint = ?, first_seen_at = ? WHERE id = ?;",
+        [(finding_fingerprint(dict(r)), r["created_at"], r["id"]) for r in stale],
+    )
+
+    # Encrypt secrets that earlier releases stored in clear
+    for key in SECRET_SETTINGS:
+        row = cursor.execute("SELECT value FROM settings WHERE key = ?;", (key,)).fetchone()
+        if row and row["value"]:
+            cursor.execute("UPDATE settings SET value = ? WHERE key = ?;", (seal_value(row["value"]), key))
+    for row in cursor.execute("SELECT id, totp_secret, totp_pending_secret FROM users;").fetchall():
+        cursor.execute(
+            "UPDATE users SET totp_secret = ?, totp_pending_secret = ? WHERE id = ?;",
+            (seal_value(row["totp_secret"] or ""), seal_value(row["totp_pending_secret"] or ""), row["id"]),
+        )
+    cursor.execute("DELETE FROM revoked_tokens WHERE expires_at < ?;", (int(time.time()),))
+    conn.commit()
 
     # Mark DB initialized on first launch with default MSSP settings only
     # (demo organizations/scans are NOT auto-seeded; loadable manually from Settings)
@@ -299,8 +355,16 @@ def init_db() -> None:
 
     conn.close()
 
+    if os.name == "posix":
+        for path, mode in ((DATA_DIR, 0o700), (REPORTS_DIR, 0o700), (DB_PATH, 0o600)):
+            try:
+                os.chmod(path, mode)
+            except OSError:
+                pass
+
 
 def seed_demo_data() -> None:
+    """Add the sample organizations. The provider profile and the AI key already configured are left alone."""
     conn = get_db_connection()
     cursor = conn.cursor()
     _seed_demo_data(cursor)
@@ -312,23 +376,7 @@ def seed_demo_data() -> None:
 def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # 1. Settings (MSSP Default White-label)
-    default_settings = {
-        "scanner_company_name": "UrielScan Purple Team MSSP",
-        "scanner_company_logo": DEFAULT_MSSP_LOGO,
-        "scanner_company_email": "security-ops@urielscan.io",
-        "scanner_company_website": "https://urielscan.io",
-        "scanner_company_address": "Cyber Defense Operations Center - Torre A, Milano, Italia",
-        "report_footer": "UrielScan v1.0 - Documento Confidenziale di Valutazione Vulnerabilità e Sicurezza Purple Team",
-        "ai_provider": "offline",
-        "ai_api_key": "",
-        "ai_model": "gpt-4o",
-        "ai_base_url": "https://api.openai.com/v1"
-    }
-    for k, v in default_settings.items():
-        cursor.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);", (k, v))
-
-    # 2. Organizations
+    # 1. Organizations (reserved .example names: the demo must never point at somebody's real domain)
     cursor.execute("""
         INSERT INTO organizations (name, industry, contact_name, contact_email, logo_data, target_scope, description, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?);
@@ -336,9 +384,9 @@ def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
         "Acme FinTech S.p.A.",
         "Financial Services & Banking",
         "Marco Rossi (CISO)",
-        "m.rossi@acmefintech.it",
+        "m.rossi@acme-fintech.example",
         ACME_LOGO,
-        "192.168.1.10, 192.168.1.15, 192.168.1.25, api.acmefintech.it, portal.acmefintech.it",
+        "192.168.1.10, 192.168.1.15, 192.168.1.25, api.acme-fintech.example, portal.acme-fintech.example",
         "Infrastruttura di core banking, API gateway per pagamenti PSD2 e portale online banking.",
         now_iso
     ))
@@ -351,9 +399,9 @@ def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
         "NovaCloud Healthcare",
         "Sanità Digitale & Ricerca Clinica",
         "Dott.ssa Elena Bianchi",
-        "e.bianchi@novacloud-health.com",
+        "e.bianchi@novacloud-health.example",
         NOVACLOUD_LOGO,
-        "ehr.novacloud-health.com, hl7-broker.novacloud-health.com, 10.200.4.0/24",
+        "ehr.novacloud-health.example, hl7-broker.novacloud-health.example, 10.200.4.0/24",
         "Piattaforma Fascicolo Sanitario Elettronico e nodi di scambio dati sanitari HL7/FHIR.",
         now_iso
     ))
@@ -363,7 +411,7 @@ def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
     hosts = [
         {
             "ip": "192.168.1.10",
-            "hostname": "api.acmefintech.it",
+            "hostname": "api.acme-fintech.example",
             "os": "Linux 5.15 (Ubuntu 22.04 LTS)",
             "ports": [
                 {"port": 80, "protocol": "tcp", "service": "http", "product": "nginx", "version": "1.18.0", "state": "open"},
@@ -373,7 +421,7 @@ def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
         },
         {
             "ip": "192.168.1.15",
-            "hostname": "portal.acmefintech.it",
+            "hostname": "portal.acme-fintech.example",
             "os": "Linux (Debian 11)",
             "ports": [
                 {"port": 80, "protocol": "tcp", "service": "http", "product": "Apache httpd", "version": "2.4.49", "state": "open"},
@@ -383,7 +431,7 @@ def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
         },
         {
             "ip": "192.168.1.25",
-            "hostname": "db-internal.acmefintech.local",
+            "hostname": "db-internal.acme-fintech.example",
             "os": "Windows Server 2019 Standard",
             "ports": [
                 {"port": 445, "protocol": "tcp", "service": "microsoft-ds", "product": "Windows SMB", "version": "SMBv2/v3", "state": "open"},
@@ -413,9 +461,9 @@ def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
         {"time": "10:00:03", "level": "INFO", "msg": "Risoluzione target e verifica raggiungibilità host: 3 host rilevati attivi"},
         {"time": "10:00:15", "level": "INFO", "msg": "Esecuzione Nmap Port & Service Discovery completata con 9 porte aperte"},
         {"time": "10:00:30", "level": "WARN", "msg": "[NMAP NSE] Rilevata vulnerabilità Apache Path Traversal su 192.168.1.15:80 (CVE-2021-41773)"},
-        {"time": "10:00:45", "level": "WARN", "msg": "[NUCLEI] Individuata vulnerabilità Remote Code Execution Spring4Shell su api.acmefintech.it (CVE-2022-22965)"},
+        {"time": "10:00:45", "level": "WARN", "msg": "[NUCLEI] Individuata vulnerabilità Remote Code Execution Spring4Shell su api.acme-fintech.example (CVE-2022-22965)"},
         {"time": "10:01:00", "level": "WARN", "msg": "[NATIVE NET] Servizio Redis non autenticato rilevato su 192.168.1.25:6379"},
-        {"time": "10:01:15", "level": "WARN", "msg": "[NATIVE WEB] Repository Git esposto pubblicamente: /.git/HEAD accessibile su portal.acmefintech.it"},
+        {"time": "10:01:15", "level": "WARN", "msg": "[NATIVE WEB] Repository Git esposto pubblicamente: /.git/HEAD accessibile su portal.acme-fintech.example"},
         {"time": "10:01:25", "level": "INFO", "msg": "Analisi Purple Team AI generata con successo. Scansione completata."}
     ]
 
@@ -520,7 +568,7 @@ def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
         (
             scan1_id, org1_id, "192.168.1.25", 6379, "tcp", "redis",
             "Istanza Redis Esposta Senza Autenticazione",
-            "high", 8.2, "CVE-2018-11235", "CWE-306", "native_net",
+            "high", 8.2, "", "CWE-306", "native_net",
             "Il server Redis accetta comandi non autenticati sulla porta pubblica, esponendo l'intera cache in memoria e consentendo potenzialmente la scrittura di file arbitrari.",
             "Native Banner Grab: Comandi INFO e PING accettati senza password.\nredis_version:6.0.9\nos:Linux 5.4.0\nconnected_clients:12\nused_memory_human:450.2M",
             "Configurare la direttiva 'requirepass' con una password robusta in redis.conf e limitare l'ascolto alla sola interfaccia di loopback ('bind 127.0.0.1').",
@@ -592,22 +640,18 @@ def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
             "Servizio Microsoft Remote Desktop (RDP) Attivo",
             "info", 0.0, "", "CWE-200", "native_net",
             "Porta RDP 3389 aperta e in ascolto. Richiede Network Level Authentication (NLA).",
-            "RDP NLA abilitato. Certificato SSL emesso per db-internal.acmefintech.local",
+            "RDP NLA abilitato. Certificato SSL emesso per db-internal.acme-fintech.example",
             "Isolare l'accesso RDP tramite VPN aziendale con autenticazione multifattore (MFA). Non esporre direttamente su Internet.",
             "Discovery", "T1046 - Network Service Discovery",
             "Best practice di monitoraggio e segmentazione perimetrale."
         )
     ]
 
-    for f in demo_findings:
-        cursor.execute("""
-            INSERT INTO findings (
-                scan_id, org_id, host, port, protocol, service,
-                title, severity, cvss, cve_ids, cwe_id, source_engine,
-                description, evidence, remediation, mitre_tactic, mitre_technique,
-                ai_insight, status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?);
-        """, (*f, now_iso))
+    columns = (
+        "host", "port", "protocol", "service", "title", "severity", "cvss", "cve_ids", "cwe_id", "source_engine",
+        "description", "evidence", "remediation", "mitre_tactic", "mitre_technique", "ai_insight",
+    )
+    insert_findings(cursor, scan1_id, org1_id, [dict(zip(columns, f[2:])) for f in demo_findings])
 
     # 5. Demo Schedules
     cursor.execute("""
@@ -621,9 +665,9 @@ def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
         "02:00",
         "MON",
         json.dumps({"profile": "full_purple", "engines": ["native_net", "native_web", "nmap", "nuclei"]}),
-        1,
-        now_iso,
-        "2026-11-17T02:00:00Z",
+        0,  # demo schedules are disabled: enabling them would start real scans
+        None,
+        None,
         now_iso
     ))
 
@@ -633,16 +677,201 @@ def _seed_demo_data(cursor: sqlite3.Cursor) -> None:
     """, (
         org2_id,
         "Audit Quotidiano Vulnerabilità Web & HL7 Healthcare",
-        "ehr.novacloud-health.com, hl7-broker.novacloud-health.com",
+        "ehr.novacloud-health.example, hl7-broker.novacloud-health.example",
         "daily",
         "04:30",
         "*",
         json.dumps({"profile": "web_ssl_audit", "engines": ["native_web", "native_net"]}),
-        1,
+        0,
         None,
-        "2026-11-15T04:30:00Z",
+        None,
         now_iso
     ))
+
+
+# ==========================================
+# FINDINGS: NORMALIZATION, IDENTITY, STORAGE
+# ==========================================
+
+_CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
+
+
+def _as_text(val: Any, limit: int = 20_000) -> str:
+    """Flatten engine/probe output to bounded text (lists become 'a, b')."""
+    if val is None:
+        return ""
+    if isinstance(val, (list, tuple, set)):
+        val = ", ".join(str(v) for v in val if v not in (None, ""))
+    elif isinstance(val, dict):
+        val = json.dumps(val, ensure_ascii=False)
+    text = str(val).replace("\x00", "")
+    return text if len(text) <= limit else text[:limit] + "\n[...truncated]"
+
+
+def _as_port(val: Any) -> Optional[int]:
+    try:
+        port = int(val)
+    except (TypeError, ValueError):
+        return None
+    return port if 0 <= port <= 65535 else None
+
+
+def _as_cvss(val: Any) -> float:
+    try:
+        score = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    return min(10.0, max(0.0, score)) if score == score else 0.0
+
+
+def normalize_severity(val: Any) -> str:
+    sev = str(val or "").strip().lower()
+    return sev if sev in SEVERITIES else "info"
+
+
+def finding_fingerprint(f: Dict[str, Any]) -> str:
+    """Stable identity of an issue across scans: same asset, same port, same problem.
+
+    Counters inside titles ("... (3 assenti)") change between runs and are ignored.
+    """
+    title = re.sub(r"\(\s*\d+[^)]*\)", "", _as_text(f.get("title"), 500))
+    title = re.sub(r"\s+", " ", title).strip().lower()
+    cves = ",".join(sorted({c.upper() for c in _CVE_RE.findall(_as_text(f.get("cve_ids"), 4000))}))
+    basis = "|".join((
+        _as_text(f.get("host"), 500).strip().lower(),
+        str(_as_port(f.get("port")) or 0),
+        _as_text(f.get("protocol") or "tcp", 20).lower(),
+        title,
+        cves,
+    ))
+    return hashlib.sha256(basis.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def insert_findings(
+    db: Any, scan_id: int, org_id: int, findings: Iterable[Dict[str, Any]], default_engine: str = "native"
+) -> int:
+    """Store findings of one scan (db is a connection or cursor inside a transaction).
+
+    An issue already triaged for the same customer keeps its triage: a false positive stays a false positive
+    and work in progress stays in progress. Something marked resolved that shows up again is open.
+    """
+    now_iso = datetime.now(timezone.utc).isoformat()
+    count = 0
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        fingerprint = finding_fingerprint(f)
+        previous = db.execute(
+            """
+            SELECT status, first_seen_at, created_at FROM findings
+            WHERE org_id = ? AND fingerprint = ? AND scan_id != ? ORDER BY id DESC LIMIT 1;
+            """,
+            (org_id, fingerprint, scan_id),
+        ).fetchone()
+        status, first_seen = "open", now_iso
+        if previous:
+            first_seen = previous["first_seen_at"] or previous["created_at"] or now_iso
+            if previous["status"] in ("false_positive", "in_progress"):
+                status = previous["status"]
+        db.execute(
+            """
+            INSERT INTO findings (
+                scan_id, org_id, host, port, protocol, service,
+                title, severity, cvss, cve_ids, cwe_id, source_engine,
+                description, evidence, remediation, mitre_tactic, mitre_technique,
+                ai_insight, status, created_at, fingerprint, first_seen_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                scan_id, org_id,
+                _as_text(f.get("host"), 500), _as_port(f.get("port")),
+                _as_text(f.get("protocol") or "tcp", 20), _as_text(f.get("service"), 200),
+                _as_text(f.get("title"), 500) or "Finding", normalize_severity(f.get("severity")),
+                _as_cvss(f.get("cvss")), _as_text(f.get("cve_ids"), 4000), _as_text(f.get("cwe_id"), 200),
+                _as_text(f.get("source_engine"), 100) or default_engine,
+                _as_text(f.get("description")), _as_text(f.get("evidence")), _as_text(f.get("remediation")),
+                _as_text(f.get("mitre_tactic"), 200), _as_text(f.get("mitre_technique"), 200),
+                _as_text(f.get("ai_insight")), status, now_iso, fingerprint, first_seen,
+            ),
+        )
+        count += 1
+    return count
+
+
+def severity_counts(findings: Iterable[Dict[str, Any]]) -> Dict[str, int]:
+    counts = dict.fromkeys(SEVERITIES, 0)
+    for f in findings:
+        counts[normalize_severity(f.get("severity"))] += 1
+    return counts
+
+
+def compute_risk(counts: Dict[str, int]) -> Dict[str, Any]:
+    score = min(100, counts.get("critical", 0) * 25 + counts.get("high", 0) * 15
+                + counts.get("medium", 0) * 5 + counts.get("low", 0) * 2)
+    label = "CRITICO" if score >= 75 else ("ALTO" if score >= 50 else ("MEDIO" if score >= 25 else "BASSO"))
+    return {"risk_score": score, "risk_label": label}
+
+
+def compare_scans(base_id: int, scan_id: int) -> Dict[str, List[Dict[str, Any]]]:
+    """Findings that appeared, disappeared or persisted between two scans."""
+    base = {f["fingerprint"]: f for f in get_findings_for_scan(base_id)}
+    current = {f["fingerprint"]: f for f in get_findings_for_scan(scan_id)}
+    return {
+        "new": [f for fp, f in current.items() if fp not in base],
+        "resolved": [f for fp, f in base.items() if fp not in current],
+        "persisting": [f for fp, f in current.items() if fp in base],
+    }
+
+
+def _target_set(targets: str) -> str:
+    return ",".join(sorted({t.lower() for t in re.split(r"[\s,;]+", targets or "") if t}))
+
+
+def find_previous_scan(scan: Dict[str, Any]) -> Optional[int]:
+    """Latest completed scan of the same organization against the same set of targets, before this one."""
+    conn = get_db_connection()
+    rows = conn.execute(
+        "SELECT id, targets FROM scans WHERE org_id = ? AND id < ? AND status = 'completed' ORDER BY id DESC LIMIT 500;",
+        (scan["org_id"], scan["id"]),
+    ).fetchall()
+    conn.close()
+    wanted = _target_set(scan.get("targets", ""))
+    return next((r["id"] for r in rows if _target_set(r["targets"]) == wanted), None)
+
+
+def recover_interrupted_scans() -> int:
+    """At startup no local scan can be running: whatever still says so died with the previous process."""
+    conn = get_db_connection()
+    with conn:
+        cur = conn.execute(
+            """
+            UPDATE scans SET status = 'failed', completed_at = ?, current_task = ?
+            WHERE agent_id IS NULL AND status IN ('running', 'queued', 'pending');
+            """,
+            (datetime.now(timezone.utc).isoformat(), "Interrotta dal riavvio del server / Interrupted by server restart"),
+        )
+    conn.close()
+    return cur.rowcount
+
+
+def fail_orphaned_probe_scans(max_silence_hours: float = 6.0) -> int:
+    """Fail remote scans whose probe was deleted or has not been heard from for hours."""
+    cutoff = datetime.fromtimestamp(time.time() - max_silence_hours * 3600, timezone.utc).isoformat()
+    conn = get_db_connection()
+    with conn:
+        cur = conn.execute(
+            """
+            UPDATE scans SET status = 'failed', completed_at = ?, current_task = ?
+            WHERE agent_id IS NOT NULL AND (
+                (status = 'running' AND started_at < ? AND NOT EXISTS (
+                    SELECT 1 FROM agents a WHERE a.id = scans.agent_id AND a.last_seen >= ?))
+                OR (status IN ('running', 'queued') AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id = scans.agent_id))
+            );
+            """,
+            (datetime.now(timezone.utc).isoformat(), "Probe remota non raggiungibile / Remote probe unreachable", cutoff, cutoff),
+        )
+    conn.close()
+    return cur.rowcount
 
 
 # Helper DB queries
@@ -650,14 +879,18 @@ def get_settings() -> Dict[str, str]:
     conn = get_db_connection()
     rows = conn.execute("SELECT key, value FROM settings;").fetchall()
     conn.close()
-    return {row["key"]: row["value"] for row in rows}
+    return {r["key"]: open_value(r["value"]) if r["key"] in SECRET_SETTINGS else r["value"] for r in rows}
 
 
-def update_settings(settings_dict: Dict[str, str]) -> None:
+def update_settings(settings_dict: Dict[str, Any]) -> None:
     conn = get_db_connection()
     with conn:
         for k, v in settings_dict.items():
-            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);", (k, str(v) if v is not None else ""))
+            val = str(v) if v is not None else ""
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?);",
+                (k, seal_value(val) if k in SECRET_SETTINGS else val),
+            )
     conn.close()
 
 
@@ -746,8 +979,20 @@ def delete_organization(org_id: int) -> bool:
     return deleted
 
 
-def get_scans(org_id: Optional[int] = None) -> List[Dict[str, Any]]:
+def get_scans(org_id: Optional[int] = None, ids: Optional[List[int]] = None) -> List[Dict[str, Any]]:
     conn = get_db_connection()
+    if ids is not None:
+        marks = ",".join("?" * len(ids))
+        rows = conn.execute(f"""
+            SELECT s.*, o.name as org_name, a.name as agent_name
+            FROM scans s
+            JOIN organizations o ON s.org_id = o.id
+            LEFT JOIN agents a ON s.agent_id = a.id
+            WHERE s.id IN ({marks})
+            ORDER BY s.id DESC;
+        """, ids).fetchall()
+        conn.close()
+        return [_scan_dict(r) for r in rows]
     if org_id:
         rows = conn.execute("""
             SELECT s.*, o.name as org_name, a.name as agent_name
@@ -767,17 +1012,15 @@ def get_scans(org_id: Optional[int] = None) -> List[Dict[str, Any]]:
         """).fetchall()
     conn.close()
 
-    res = []
-    for r in rows:
-        item = dict(r)
-        item["engines"] = json.loads(item.get("engines_json") or "[]")
-        item["config"] = json.loads(item.get("config_json") or "{}")
-        item["summary"] = json.loads(item.get("summary_json") or "{}")
-        item["hosts"] = json.loads(item.get("hosts_json") or "[]")
-        item["logs"] = json.loads(item.get("logs_json") or "[]")
-        item["ai_analysis"] = json.loads(item.get("ai_analysis_json") or "{}")
-        res.append(item)
-    return res
+    return [_scan_dict(r) for r in rows]
+
+
+def _scan_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    """Decode the JSON columns once and drop the raw copies (they doubled every API response)."""
+    item = dict(row)
+    for name, empty in (("engines", "[]"), ("config", "{}"), ("summary", "{}"), ("hosts", "[]"), ("logs", "[]"), ("ai_analysis", "{}")):
+        item[name] = json.loads(item.pop(f"{name}_json", None) or empty)
+    return item
 
 
 def get_scan_by_id(scan_id: int) -> Optional[Dict[str, Any]]:
@@ -793,14 +1036,7 @@ def get_scan_by_id(scan_id: int) -> Optional[Dict[str, Any]]:
     if not row:
         return None
 
-    item = dict(row)
-    item["engines"] = json.loads(item.get("engines_json") or "[]")
-    item["config"] = json.loads(item.get("config_json") or "{}")
-    item["hosts"] = json.loads(item.get("hosts_json") or "[]")
-    item["summary"] = json.loads(item.get("summary_json") or "{}")
-    item["logs"] = json.loads(item.get("logs_json") or "[]")
-    item["ai_analysis"] = json.loads(item.get("ai_analysis_json") or "{}")
-    return item
+    return _scan_dict(row)
 
 
 def get_findings_for_scan(scan_id: int) -> List[Dict[str, Any]]:
@@ -838,7 +1074,8 @@ def get_dashboard_stats(org_id: Optional[int] = None) -> Dict[str, Any]:
     total_orgs = 1 if org_id else conn.execute("SELECT COUNT(*) FROM organizations;").fetchone()[0]
 
     # Findings counts by severity
-    f_filter = "WHERE org_id = ?" if org_id else ""
+    # Triaged-away findings must not keep the posture red
+    f_filter = "WHERE status NOT IN ('resolved', 'false_positive')" + (" AND org_id = ?" if org_id else "")
     findings_stats = conn.execute(f"""
         SELECT
             COUNT(*) as total,
@@ -870,8 +1107,7 @@ def get_dashboard_stats(org_id: Optional[int] = None) -> Dict[str, Any]:
     crit = findings_stats["critical"] or 0
     high = findings_stats["high"] or 0
     med = findings_stats["medium"] or 0
-    # Global posture risk score calculation (0 - 100)
-    risk_score = min(100, int((crit * 25) + (high * 15) + (med * 5))) if (crit + high + med) > 0 else 0
+    risk_score = compute_risk({"critical": crit, "high": high, "medium": med, "low": findings_stats["low"] or 0})["risk_score"]
 
     return {
         "total_scans": total_scans,
@@ -894,59 +1130,175 @@ def get_dashboard_stats(org_id: Optional[int] = None) -> Dict[str, Any]:
 # USER & AUTH DATABASE HELPERS
 # ==========================================
 
+def _user_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    user = dict(row)
+    user["totp_secret"] = open_value(user.get("totp_secret"))
+    user["totp_pending_secret"] = open_value(user.get("totp_pending_secret"))
+    return user
+
+
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     conn = get_db_connection()
     row = conn.execute("SELECT * FROM users WHERE username = ?;", (username,)).fetchone()
     conn.close()
-    return dict(row) if row else None
+    return _user_dict(row) if row else None
 
 
-def update_user_password(username: str, password_hash: str, salt: str) -> bool:
+def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
+    conn = get_db_connection()
+    row = conn.execute("SELECT * FROM users WHERE id = ?;", (user_id,)).fetchone()
+    conn.close()
+    return _user_dict(row) if row else None
+
+
+def list_users() -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    rows = conn.execute(
+        """
+        SELECT id, username, role, totp_enabled, must_change_password, disabled, last_login, created_at
+        FROM users ORDER BY username COLLATE NOCASE;
+        """
+    ).fetchall()
+    conn.close()
+    return [
+        {**dict(r), **{k: bool(r[k]) for k in ("totp_enabled", "must_change_password", "disabled")}}
+        for r in rows
+    ]
+
+
+def create_user(username: str, password_hash: str, salt: str, role: str) -> int:
+    """New accounts must replace the password chosen by the administrator at first sign-in."""
+    conn = get_db_connection()
+    try:
+        with conn:
+            return conn.execute(
+                """
+                INSERT INTO users (username, password_hash, salt, role, must_change_password, created_at)
+                VALUES (?, ?, ?, ?, 1, ?);
+                """,
+                (username, password_hash, salt, role, datetime.now(timezone.utc).isoformat()),
+            ).lastrowid
+    finally:
+        conn.close()
+
+
+def _update_user(where: str, key: Any, assignments: str, params: tuple = ()) -> bool:
     conn = get_db_connection()
     with conn:
-        cur = conn.execute(
-            "UPDATE users SET password_hash = ?, salt = ?, must_change_password = 0 WHERE username = ?;",
-            (password_hash, salt, username)
-        )
-        updated = cur.rowcount > 0
+        updated = conn.execute(f"UPDATE users SET {assignments} WHERE {where} = ?;", (*params, key)).rowcount > 0
     conn.close()
     return updated
+
+
+def update_user_password(username: str, password_hash: str, salt: str, must_change: bool = False) -> bool:
+    """Changing the password also ends every open session of the account (token_version)."""
+    return _update_user(
+        "username", username,
+        "password_hash = ?, salt = ?, must_change_password = ?, token_version = token_version + 1",
+        (password_hash, salt, int(must_change)),
+    )
+
+
+def upgrade_password_hash(username: str, password_hash: str, salt: str) -> bool:
+    """Same password, stronger work factor: sessions stay valid."""
+    return _update_user("username", username, "password_hash = ?, salt = ?", (password_hash, salt))
+
+
+def set_user_role(user_id: int, role: str) -> bool:
+    return _update_user("id", user_id, "role = ?, token_version = token_version + 1", (role,))
+
+
+def set_user_disabled(user_id: int, disabled: bool) -> bool:
+    return _update_user("id", user_id, "disabled = ?, token_version = token_version + 1", (int(disabled),))
+
+
+def count_active_admins(exclude_id: Optional[int] = None) -> int:
+    conn = get_db_connection()
+    row = conn.execute(
+        "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0 AND id != ?;", (exclude_id or 0,)
+    ).fetchone()
+    conn.close()
+    return row[0]
+
+
+def delete_user(user_id: int) -> bool:
+    conn = get_db_connection()
+    with conn:
+        deleted = conn.execute("DELETE FROM users WHERE id = ?;", (user_id,)).rowcount > 0
+    conn.close()
+    return deleted
+
+
+def record_user_login(username: str) -> None:
+    _update_user("username", username, "last_login = ?", (datetime.now(timezone.utc).isoformat(),))
 
 
 def set_user_pending_totp(username: str, pending_secret: str) -> bool:
-    conn = get_db_connection()
-    with conn:
-        cur = conn.execute(
-            "UPDATE users SET totp_pending_secret = ? WHERE username = ?;",
-            (pending_secret, username)
-        )
-        updated = cur.rowcount > 0
-    conn.close()
-    return updated
+    return _update_user("username", username, "totp_pending_secret = ?", (seal_value(pending_secret),))
 
 
 def enable_user_totp(username: str, totp_secret: str) -> bool:
-    conn = get_db_connection()
-    with conn:
-        cur = conn.execute(
-            "UPDATE users SET totp_secret = ?, totp_enabled = 1, totp_pending_secret = '' WHERE username = ?;",
-            (totp_secret, username)
-        )
-        updated = cur.rowcount > 0
-    conn.close()
-    return updated
+    return _update_user(
+        "username", username,
+        "totp_secret = ?, totp_enabled = 1, totp_pending_secret = '', totp_last_step = 0",
+        (seal_value(totp_secret),),
+    )
 
 
 def disable_user_totp(username: str) -> bool:
+    return _update_user("username", username, "totp_secret = '', totp_enabled = 0, totp_pending_secret = ''")
+
+
+def consume_totp_step(username: str, step: int) -> bool:
+    """Atomically mark a TOTP step as used. False means that code (or a later one) already signed somebody in."""
+    conn = get_db_connection()
+    with conn:
+        ok = conn.execute(
+            "UPDATE users SET totp_last_step = ? WHERE username = ? AND totp_last_step < ?;", (step, username, step)
+        ).rowcount > 0
+    conn.close()
+    return ok
+
+
+def add_revoked_token(jti: str, expires_at: int) -> None:
+    conn = get_db_connection()
+    with conn:
+        conn.execute("DELETE FROM revoked_tokens WHERE expires_at < ?;", (int(time.time()),))
+        conn.execute("INSERT OR IGNORE INTO revoked_tokens (jti, expires_at) VALUES (?, ?);", (jti, expires_at))
+    conn.close()
+
+
+def is_token_revoked(jti: str) -> bool:
+    conn = get_db_connection()
+    row = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?;", (jti,)).fetchone()
+    conn.close()
+    return row is not None
+
+
+# ==========================================
+# AUDIT LOG
+# ==========================================
+
+_AUDIT_MAX_ROWS = 20_000
+
+
+def add_audit_event(action: str, username: str = "", client_ip: str = "", detail: str = "", status: int = 0) -> None:
     conn = get_db_connection()
     with conn:
         cur = conn.execute(
-            "UPDATE users SET totp_secret = '', totp_enabled = 0, totp_pending_secret = '' WHERE username = ?;",
-            (username,)
+            "INSERT INTO audit_log (created_at, username, client_ip, action, detail, status) VALUES (?, ?, ?, ?, ?, ?);",
+            (datetime.now(timezone.utc).isoformat(), username[:120], client_ip[:64], action[:200], detail[:500], status),
         )
-        updated = cur.rowcount > 0
+        if cur.lastrowid % 200 == 0:
+            conn.execute("DELETE FROM audit_log WHERE id <= ?;", (cur.lastrowid - _AUDIT_MAX_ROWS,))
     conn.close()
-    return updated
+
+
+def get_audit_log(limit: int = 200) -> List[Dict[str, Any]]:
+    conn = get_db_connection()
+    rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?;", (limit,)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 # ==========================================

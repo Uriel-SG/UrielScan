@@ -1,18 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { 
+  Bell,
   Building2, 
   Settings, 
   Sparkles, 
   Cpu, 
-  Upload, 
   Check, 
   Plus, 
   Trash2, 
   Edit3, 
   DownloadCloud, 
   Globe, 
-  Mail, 
   CheckCircle2, 
   AlertCircle,
   RefreshCw,
@@ -23,8 +22,6 @@ import {
   Loader2,
   Database,
   Radio,
-  Server,
-  Activity,
   ChevronDown,
   Terminal,
   Link2
@@ -33,12 +30,27 @@ import { Organization, ScannerProfile, EngineStatus, AuthUser, RemoteAgent, Prob
 import { api } from '../services/api';
 import { useToast, ConfirmModal } from './UIFeedback';
 import { useI18n } from '../i18n/LanguageContext';
+import { usePermissions } from '../utils/permissions';
+import { copyText, useDialog } from '../utils/ui';
+import { formatDateTime } from '../utils/scan';
+import { MIN_PASSWORD_LENGTH } from './ChangePasswordView';
+import { UsersPanel } from './UsersPanel';
+import { AuditLogPanel } from './AuditLogPanel';
+import { NotificationSettings } from './NotificationSettings';
+
+type Section = 'orgs' | 'branding' | 'ai' | 'notifications' | 'engines' | 'security' | 'database' | 'probes';
+
+/** Providers that cannot answer without an API key */
+const CLOUD_AI_PROVIDERS = ['gemini', 'openai', 'anthropic'];
+const sameAddress = (a?: string, b?: string) => (a || '').trim().replace(/\/+$/, '') === (b || '').trim().replace(/\/+$/, '');
 
 interface SettingsAndOrgsProps {
   organizations: Organization[];
-  scannerProfile: ScannerProfile;
+  /** null until the server has answered: forms stay locked, so defaults cannot overwrite what is stored */
+  scannerProfile: ScannerProfile | null;
   engineStatus: EngineStatus;
-  onRefreshData: () => void;
+  engineStatusLoaded: boolean;
+  onRefreshData: () => void | Promise<void>;
   currentUser?: AuthUser | null;
   onUserUpdated?: (user: AuthUser) => void;
 }
@@ -47,16 +59,21 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
   organizations,
   scannerProfile,
   engineStatus,
+  engineStatusLoaded,
   onRefreshData,
   currentUser,
   onUserUpdated,
 }) => {
-  const { lang, locale, L } = useI18n();
+  const { locale, L } = useI18n();
   const { showToast } = useToast();
-  const [activeSection, setActiveSection] = useState<'orgs' | 'branding' | 'ai' | 'engines' | 'security' | 'database' | 'probes'>('orgs');
+  const { canOperate, isAdmin } = usePermissions();
+  const [auditRefresh, setAuditRefresh] = useState<number>(0);
+  const refreshAudit = () => setAuditRefresh((n) => n + 1);
+  const [activeSection, setActiveSection] = useState<Section>('orgs');
 
   // Remote Probes state
   const [agents, setAgents] = useState<RemoteAgent[]>([]);
+  const [agentsError, setAgentsError] = useState<string | null>(null);
   const [isLoadingAgents, setIsLoadingAgents] = useState<boolean>(false);
   const [probeOrgId, setProbeOrgId] = useState<string>('');
   const [probeName, setProbeName] = useState<string>('');
@@ -69,15 +86,20 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
   useEffect(() => {
     if (!openInstallerMenu) return;
     const closeMenu = () => setOpenInstallerMenu(null);
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && closeMenu();
+    window.addEventListener('keydown', onKey);
     window.addEventListener('click', closeMenu);
     window.addEventListener('scroll', closeMenu, true);
     return () => {
+      window.removeEventListener('keydown', onKey);
       window.removeEventListener('click', closeMenu);
       window.removeEventListener('scroll', closeMenu, true);
     };
   }, [openInstallerMenu]);
   const [installerPackage, setInstallerPackage] = useState<ProbeInstallerPackage | null>(null);
-  const [installerTokenHint, setInstallerTokenHint] = useState<string | undefined>(undefined);
+  // Keys seen in this session: with them another installer can be made without disconnecting the probe
+  const probeKeys = useRef<Record<string, string>>({});
+  const installerDialogRef = useDialog(installerPackage !== null, () => setInstallerPackage(null));
   const [installerInsecure, setInstallerInsecure] = useState<boolean>(false);
   const [copiedPkgField, setCopiedPkgField] = useState<'url' | 'cmd' | null>(null);
 
@@ -92,27 +114,67 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
   const [orgLogoBase64, setOrgLogoBase64] = useState<string>('');
 
   // Scanner Profile state
-  const [scannerName, setScannerName] = useState<string>(scannerProfile.company_name);
-  const [scannerEmail, setScannerEmail] = useState<string>(scannerProfile.contact_email);
-  const [scannerWebsite, setScannerWebsite] = useState<string>(scannerProfile.website);
-  const [scannerFooter, setScannerFooter] = useState<string>(scannerProfile.report_footer);
-  const [scannerLogoBase64, setScannerLogoBase64] = useState<string>(scannerProfile.logo_url || '');
+  const [scannerName, setScannerName] = useState<string>('');
+  const [scannerEmail, setScannerEmail] = useState<string>('');
+  const [scannerWebsite, setScannerWebsite] = useState<string>('');
+  const [scannerFooter, setScannerFooter] = useState<string>('');
+  const [scannerLogoBase64, setScannerLogoBase64] = useState<string>('');
   const [brandingSaved, setBrandingSaved] = useState<boolean>(false);
 
   // AI Configuration state
-  const [aiProvider, setAiProvider] = useState<string>(scannerProfile.ai_provider);
-  const [aiApiKey, setAiApiKey] = useState<string>(scannerProfile.ai_api_key || '');
-  const [hasSavedAiKey, setHasSavedAiKey] = useState<boolean>(Boolean(scannerProfile.ai_api_key_configured));
-  const [maskedAiKey, setMaskedAiKey] = useState<string>(scannerProfile.ai_api_key_masked || '');
-  const [aiModel, setAiModel] = useState<string>(scannerProfile.ai_model);
-  const [aiBaseUrl, setAiBaseUrl] = useState<string>(scannerProfile.ai_base_url || '');
+  const [aiProvider, setAiProvider] = useState<string>('offline');
+  const [aiApiKey, setAiApiKey] = useState<string>('');
+  const [hasSavedAiKey, setHasSavedAiKey] = useState<boolean>(false);
+  const [maskedAiKey, setMaskedAiKey] = useState<string>('');
+  const [aiModel, setAiModel] = useState<string>('');
+  const [aiBaseUrl, setAiBaseUrl] = useState<string>('');
   const [isTestingAI, setIsTestingAI] = useState<boolean>(false);
   const [aiTestResult, setAiTestResult] = useState<{ success: boolean; message: string } | null>(null);
 
+  // Fill the forms when a stored value arrives or changes. The periodic reload brings equal values,
+  // so it does not run and what is being typed stays.
+  const profileLoaded = scannerProfile !== null;
   useEffect(() => {
+    if (!scannerProfile) return;
+    setScannerName(scannerProfile.company_name);
+    setScannerEmail(scannerProfile.contact_email);
+    setScannerWebsite(scannerProfile.website);
+    setScannerFooter(scannerProfile.report_footer);
+    setScannerLogoBase64(scannerProfile.logo_url || '');
+  }, [
+    profileLoaded,
+    scannerProfile?.company_name,
+    scannerProfile?.contact_email,
+    scannerProfile?.website,
+    scannerProfile?.report_footer,
+    scannerProfile?.logo_url,
+  ]);
+  useEffect(() => {
+    if (!scannerProfile) return;
+    setAiProvider(scannerProfile.ai_provider);
+    setAiModel(scannerProfile.ai_model);
+    setAiBaseUrl(scannerProfile.ai_base_url || '');
+  }, [profileLoaded, scannerProfile?.ai_provider, scannerProfile?.ai_model, scannerProfile?.ai_base_url]);
+  useEffect(() => {
+    if (!scannerProfile) return;
     setHasSavedAiKey(Boolean(scannerProfile.ai_api_key_configured));
     setMaskedAiKey(scannerProfile.ai_api_key_masked || '');
-  }, [scannerProfile.ai_api_key_configured, scannerProfile.ai_api_key_masked]);
+  }, [profileLoaded, scannerProfile?.ai_api_key_configured, scannerProfile?.ai_api_key_masked]);
+
+  const aiDestinationChanged =
+    scannerProfile !== null &&
+    (aiProvider !== scannerProfile.ai_provider || !sameAddress(aiBaseUrl, scannerProfile.ai_base_url));
+  const needsAiKey = CLOUD_AI_PROVIDERS.includes(aiProvider) && (!hasSavedAiKey || aiDestinationChanged);
+  const aiKeyMissing = needsAiKey && !aiApiKey.trim();
+
+  const handleAiProviderChange = (next: string) => {
+    setAiProvider(next);
+    setAiTestResult(null);
+    // Model names and addresses belong to one provider: never carry them over to another
+    const isStored = next === scannerProfile?.ai_provider;
+    setAiModel(isStored ? scannerProfile?.ai_model || '' : '');
+    setAiBaseUrl(isStored ? scannerProfile?.ai_base_url || '' : '');
+  };
 
   // Engine auto-installer state (Nmap, Nuclei, OWASP ZAP + JRE, Tor Onion, Subfinder, httpx, Feroxbuster, Subzy)
   const [installingEngine, setInstallingEngine] = useState<
@@ -153,21 +215,30 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
   });
   const [isModalLoading, setIsModalLoading] = useState<boolean>(false);
 
-  // Fetch current user 2FA status on mount & probes
+  /** The change already happened: a failure to read the user again must not look like its failure. */
+  const refreshMe = async () => {
+    try {
+      const res = await api.getAuthMe();
+      setTwoFactorEnabled(Boolean(res.user.two_factor_enabled));
+      onUserUpdated?.(res.user);
+    } catch {
+      // the next request will tell
+    }
+  };
+
+  // Once: updating the user re-renders the parent, so depending on its callback would loop
   useEffect(() => {
-    api.getAuthMe().then((res) => {
-      setTwoFactorEnabled(res.user.two_factor_enabled);
-      if (onUserUpdated) onUserUpdated(res.user);
-    }).catch(() => {});
-  }, [onUserUpdated]);
+    refreshMe();
+  }, []);
 
   const fetchAgents = async () => {
     setIsLoadingAgents(true);
     try {
       const data = await api.getAgents();
       setAgents(data);
-    } catch (err) {
-      console.warn('Errore recupero sonde remote:', err);
+      setAgentsError(null);
+    } catch (err: any) {
+      setAgentsError(err.message);
     } finally {
       setIsLoadingAgents(false);
     }
@@ -191,6 +262,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
     setIsCreatingProbe(true);
     try {
       const created = await api.createAgent({ org_id: targetOrgId, name: probeName.trim() });
+      if (created.token) probeKeys.current[String(created.id)] = created.token;
       setNewlyCreatedProbe(created);
       setProbeName('');
       showToast(L(`Probe "${created.name}" created successfully.`, `Sonda "${created.name}" creata con successo.`), 'success');
@@ -202,32 +274,54 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
     }
   };
 
-  const handlePrepareInstaller = async (
-    agentId: string,
-    platform: 'windows_msi' | 'linux_sh',
-    token?: string,
-    insecureFlag: boolean = installerInsecure
-  ) => {
-    const key = `${agentId}:${platform}`;
-    setDownloadingInstallerKey(key);
-    setOpenInstallerMenu(null);
-    if (token) setInstallerTokenHint(token);
-    else if (installerPackage && String(installerPackage.agent_id) !== String(agentId)) setInstallerTokenHint(undefined);
+  type InstallerPlatform = 'windows_msi' | 'linux_sh';
+
+  /** Throws on failure. `rotate` makes a new key, which disconnects a probe already installed. */
+  const requestInstaller = async (agentId: string, platform: InstallerPlatform, insecure: boolean, rotate = false) => {
+    setDownloadingInstallerKey(`${agentId}:${platform}`);
     try {
-      const effectiveToken = token || (installerPackage && String(installerPackage.agent_id) === String(agentId) ? installerTokenHint : undefined);
       const pkg = await api.createProbeInstallerLink(agentId, {
         platform,
         server_url: probeServerUrl.trim() || window.location.origin,
-        token: effectiveToken,
-        insecure: insecureFlag,
+        insecure,
+        ...(rotate ? { rotate: true } : { token: probeKeys.current[agentId] }),
       });
+      if (pkg.token) probeKeys.current[agentId] = pkg.token;
+      setInstallerInsecure(insecure);
       setInstallerPackage(pkg);
       setCopiedPkgField(null);
-    } catch (err: any) {
-      showToast(err?.message || L('Failed to prepare probe installer.', 'Errore nella preparazione installer sonda.'), 'error');
+      if (rotate) await fetchAgents();
+    } catch (err) {
+      // The key may have been replaced elsewhere: ask again before making a new one
+      if (!rotate) delete probeKeys.current[agentId];
+      throw err;
     } finally {
       setDownloadingInstallerKey(null);
     }
+  };
+
+  const handlePrepareInstaller = async (agentId: string, platform: InstallerPlatform, insecure = false) => {
+    setOpenInstallerMenu(null);
+    if (probeKeys.current[agentId]) {
+      try {
+        await requestInstaller(agentId, platform, insecure);
+      } catch (err: any) {
+        showToast(err.message, 'error');
+      }
+      return;
+    }
+    const agent = agents.find((a) => String(a.id) === agentId);
+    setConfirmModal({
+      isOpen: true,
+      title: L(`New Key for "${agent?.name || agentId}"`, `Nuova Chiave per "${agent?.name || agentId}"`),
+      description: L(
+        'The installer carries the probe key, and the server does not keep a readable copy of it: a new one must be created. A probe already installed with the old key stops working until you reinstall it.',
+        "L'installer contiene la chiave della sonda e il server non ne conserva una copia leggibile: bisogna crearne una nuova. Una sonda già installata con la vecchia chiave smette di funzionare finché non la reinstalli."
+      ),
+      confirmText: L('Create New Key', 'Crea Nuova Chiave'),
+      isDestructive: true,
+      action: () => requestInstaller(agentId, platform, insecure, true),
+    });
   };
 
   const triggerDirectInstallerDownload = (pkg: ProbeInstallerPackage) => {
@@ -255,6 +349,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
       isDestructive: true,
       action: async () => {
         await api.deleteAgent(agent.id);
+        delete probeKeys.current[String(agent.id)];
+        setNewlyCreatedProbe((cur) => (cur && String(cur.id) === String(agent.id) ? null : cur));
         showToast(L(`Probe "${agent.name}" revoked.`, `Sonda "${agent.name}" revocata.`), 'info');
         await fetchAgents();
       },
@@ -264,6 +360,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
   // Logo upload helper (converts to base64 Data URI, capped at 512 KB, raster formats only)
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>, target: 'org' | 'scanner') => {
     const file = e.target.files?.[0];
+    // Let the same file be chosen again after removing it
+    e.target.value = '';
     if (!file) return;
     if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) {
       showToast(L('Only PNG, JPEG, WebP, or GIF logos are allowed.', 'Sono consentiti solo loghi PNG, JPEG, WebP o GIF.'), 'warning');
@@ -296,10 +394,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
           industry: orgIndustry,
           target_scope: orgScope,
           notes: orgNotes,
-          logo_url: orgLogoBase64 || editingOrg.logo_url,
+          logo_url: orgLogoBase64,
         });
         showToast(L(`Organization "${orgName}" updated.`, `Organizzazione "${orgName}" aggiornata.`), 'success');
         setEditingOrg(null);
+        setIsCreatingOrg(false);
       } else {
         await api.createOrganization({
           name: orgName,
@@ -318,7 +417,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
       setOrgScope('');
       setOrgNotes('');
       setOrgLogoBase64('');
-      onRefreshData();
+      await onRefreshData();
     } catch (err: any) {
       showToast(err.message || L('Error saving organization.', 'Errore salvataggio organizzazione.'), 'error');
     }
@@ -375,7 +474,19 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
   };
 
   // Save AI Config & Test
+  const showAiKeyMissing = () =>
+    showToast(
+      hasSavedAiKey
+        ? L('Provider or address changed: type the API key again.', "Provider o indirizzo cambiato: inserisci di nuovo la chiave API.")
+        : L('This provider needs an API key.', 'Questo provider richiede una chiave API.'),
+      'warning'
+    );
+
   const handleSaveAIConfig = async () => {
+    if (aiKeyMissing) {
+      showAiKeyMissing();
+      return;
+    }
     try {
       const updated = await api.updateScannerProfile({
         ai_provider: aiProvider as any,
@@ -416,6 +527,10 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
   };
 
   const handleTestAI = async () => {
+    if (aiKeyMissing) {
+      showAiKeyMissing();
+      return;
+    }
     setIsTestingAI(true);
     setAiTestResult(null);
     try {
@@ -501,9 +616,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
         if (res.ip) setTorExitInfo({ ip: res.ip, is_tor: res.is_tor });
         const msg = res.ip
           ? `${L('Tor daemon active — Exit IP', 'Demone Tor attivo — Exit IP')}: ${res.ip}`
-          : L('Tor daemon active.', 'Demone Tor attivo.');
+          : res.ok
+          ? L('Tor daemon active.', 'Demone Tor attivo.')
+          : res.error || res.message || L('Tor is not available.', 'Tor non è disponibile.');
         setEngineInstallResult(msg);
-        showToast(msg, 'success');
+        showToast(msg, res.ok ? 'success' : 'error');
       }
       onRefreshData();
     } catch (err: any) {
@@ -541,8 +658,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
       setSetupData(null);
       setTotpVerifyCode('');
       showToast(L('Two-factor authentication successfully enabled!', 'Autenticazione a due fattori attivata con successo!'), 'success', L('2FA Protected', '2FA Protetto'));
-      const updated = await api.getAuthMe();
-      if (onUserUpdated) onUserUpdated(updated.user);
+      refreshAudit();
+      await refreshMe();
     } catch (err: any) {
       showToast(err.message || L('Incorrect code. Please try again.', 'Codice errato. Riprova.'), 'error');
     }
@@ -551,7 +668,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
   const handleDisable2FA = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!disablePassword || disableTotpCode.trim().length < 6) {
-      showToast(L('Enter administrator password and current 6-digit OTP code.', 'Inserisci password amministratore e codice OTP a 6 cifre.'), 'warning');
+      showToast(L('Enter your password and the current 6-digit OTP code.', 'Inserisci la tua password e il codice OTP a 6 cifre.'), 'warning');
       return;
     }
     try {
@@ -560,8 +677,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
       setDisablePassword('');
       setDisableTotpCode('');
       showToast(L('Two-factor authentication disabled.', 'Autenticazione a due fattori disabilitata.'), 'info');
-      const updated = await api.getAuthMe();
-      if (onUserUpdated) onUserUpdated(updated.user);
+      refreshAudit();
+      await refreshMe();
     } catch (err: any) {
       showToast(err.message || L('Invalid password or TOTP code.', 'Password o codice OTP non corretti.'), 'error');
     }
@@ -574,6 +691,10 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
       showToast(L('Please fill in all password fields.', 'Compila tutti i campi password.'), 'warning');
       return;
     }
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+      showToast(L(`The new password needs at least ${MIN_PASSWORD_LENGTH} characters.`, `La nuova password deve avere almeno ${MIN_PASSWORD_LENGTH} caratteri.`), 'warning');
+      return;
+    }
     if (newPassword !== confirmPassword) {
       showToast(L('Passwords do not match.', 'Le due password non corrispondono.'), 'warning');
       return;
@@ -584,7 +705,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      showToast(L('Password updated successfully.', 'Password aggiornata con successo.'), 'success');
+      showToast(L('Password updated. Your other sessions have been closed.', 'Password aggiornata. Le altre tue sessioni sono state chiuse.'), 'success');
+      refreshAudit();
     } catch (err: any) {
       showToast(err.message || L('Error changing password.', 'Errore cambio password.'), 'error');
     } finally {
@@ -613,24 +735,33 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
         </div>
       </div>
 
+      {!profileLoaded && isAdmin && (
+        <div role="alert" className="p-3 rounded border border-amber-500/60 bg-amber-950/20 text-xs text-amber-400">
+          {L('Settings not loaded yet: saving is locked so that stored values are not overwritten.', 'Impostazioni non ancora caricate: il salvataggio è bloccato per non sovrascrivere i valori esistenti.')}
+        </div>
+      )}
+
       {/* Navigation tabs */}
-      <div className="flex items-center space-x-1.5 border-b border-theme pb-2 overflow-x-auto text-xs">
-        {[
+      <nav aria-label={L('Settings sections', 'Sezioni impostazioni')} className="flex items-center space-x-1.5 border-b border-theme pb-2 overflow-x-auto lg:overflow-visible lg:flex-wrap lg:gap-y-1.5 text-xs">
+        {([
           { id: 'orgs', label: L('Client Organizations', 'Organizzazioni Clienti'), icon: Building2 },
           { id: 'probes', label: L('Remote Probes', 'Sonde Remote'), icon: Radio },
-          { id: 'branding', label: L('MSSP Branding', 'Branding MSSP'), icon: Globe },
-          { id: 'ai', label: L('AI Configuration', 'Configurazione AI'), icon: Sparkles },
+          { id: 'branding', label: L('MSSP Branding', 'Branding MSSP'), icon: Globe, admin: true },
+          { id: 'ai', label: L('AI Configuration', 'Configurazione AI'), icon: Sparkles, admin: true },
+          { id: 'notifications', label: L('Notifications', 'Notifiche'), icon: Bell, admin: true },
           { id: 'engines', label: L('Engines & Nuclei', 'Motori & Nuclei'), icon: Cpu },
-          { id: 'security', label: L('Admin Security & 2FA', 'Sicurezza & 2FA Admin'), icon: Lock },
-          { id: 'database', label: L('Data Management & Reset', 'Gestione Dati & Reset'), icon: Database },
-        ].map((tab) => {
+          { id: 'security', label: isAdmin ? L('Security & Users', 'Sicurezza & Utenti') : L('My Security', 'La Mia Sicurezza'), icon: Lock },
+          { id: 'database', label: L('Data Management & Reset', 'Gestione Dati & Reset'), icon: Database, admin: true },
+        ] as Array<{ id: Section; label: string; icon: React.ElementType; admin?: boolean }>).filter((tab) => isAdmin || !tab.admin).map((tab) => {
           const Icon = tab.icon;
           const isActive = activeSection === tab.id;
           return (
             <button
               key={tab.id}
-              onClick={() => setActiveSection(tab.id as any)}
-              className={`flex items-center space-x-1.5 px-3 py-1.5 rounded text-xs font-semibold border transition ${
+              type="button"
+              aria-current={isActive ? 'page' : undefined}
+              onClick={() => setActiveSection(tab.id)}
+              className={`shrink-0 whitespace-nowrap flex items-center space-x-1.5 px-3 py-1.5 rounded text-xs font-semibold border transition ${
                 isActive
                   ? 'border-theme-accent bg-subtle text-theme-primary'
                   : 'border-transparent text-theme-muted hover:text-theme-primary'
@@ -641,7 +772,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
             </button>
           );
         })}
-      </div>
+      </nav>
 
       {/* SECTION 1: ORGANIZATIONS */}
       {activeSection === 'orgs' && (
@@ -650,7 +781,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
             <h2 className="text-xs font-bold uppercase tracking-wider text-theme-secondary">
               {L(`Client Tenant Portfolio (${organizations.length})`, `Portafoglio Tenant Clienti (${organizations.length})`)}
             </h2>
-            <button
+            {canOperate && <button
+              type="button"
               onClick={() => {
                 setEditingOrg(null);
                 setOrgName('');
@@ -665,20 +797,21 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
             >
               <Plus className="w-3.5 h-3.5" />
               <span>{isCreatingOrg ? L('Close Form', 'Chiudi Form') : L('Add Organization', 'Aggiungi Organizzazione')}</span>
-            </button>
+            </button>}
           </div>
 
-          {isCreatingOrg && (
+          {isCreatingOrg && canOperate && (
             <form onSubmit={handleSaveOrg} className="card-industrial p-4 space-y-3">
               <h3 className="text-xs font-bold text-theme-primary">
                 {editingOrg ? L(`Edit Organization #${editingOrg.id}`, `Modifica Organizzazione #${editingOrg.id}`) : L('New Client Organization', 'Nuova Organizzazione Cliente')}
               </h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-theme-secondary mb-1">
+                  <label htmlFor="settings-field-1" className="block text-xs font-medium text-theme-secondary mb-1">
                     {L('Company Name / Client Name *', 'Ragione Sociale / Nome Cliente *')}
                   </label>
                   <input
+                    id="settings-field-1"
                     type="text"
                     required
                     value={orgName}
@@ -688,10 +821,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-theme-secondary mb-1">
+                  <label htmlFor="settings-field-2" className="block text-xs font-medium text-theme-secondary mb-1">
                     {L('Contact Email / CISO *', 'Email Contatto / CISO *')}
                   </label>
                   <input
+                    id="settings-field-2"
                     type="email"
                     required
                     value={orgEmail}
@@ -701,10 +835,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-theme-secondary mb-1">
+                  <label htmlFor="settings-field-3" className="block text-xs font-medium text-theme-secondary mb-1">
                     {L('Industry Sector', 'Settore Industriale')}
                   </label>
                   <input
+                    id="settings-field-3"
                     type="text"
                     value={orgIndustry}
                     onChange={(e) => setOrgIndustry(e.target.value)}
@@ -713,10 +848,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-theme-secondary mb-1">
+                  <label htmlFor="settings-field-4" className="block text-xs font-medium text-theme-secondary mb-1">
                     {L('Default Target Scope (CIDR / Domains)', 'Target Scope Predefinito (CIDR / Domini)')}
                   </label>
                   <input
+                    id="settings-field-4"
                     type="text"
                     value={orgScope}
                     onChange={(e) => setOrgScope(e.target.value)}
@@ -725,10 +861,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                   />
                 </div>
                 <div className="md:col-span-2">
-                  <label className="block text-xs font-medium text-theme-secondary mb-1">
+                  <label htmlFor="settings-field-5" className="block text-xs font-medium text-theme-secondary mb-1">
                     {L('Operational Notes / Compliance', 'Note Operative / Conformità')}
                   </label>
                   <textarea
+                    id="settings-field-5"
                     rows={2}
                     value={orgNotes}
                     onChange={(e) => setOrgNotes(e.target.value)}
@@ -737,15 +874,24 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-theme-secondary mb-1">
-                    {L('Company Logo (File or SVG)', 'Logo Aziendale (File o SVG)')}
+                  <label htmlFor="settings-field-6" className="block text-xs font-medium text-theme-secondary mb-1">
+                    {L('Company Logo (PNG, JPEG, WebP or GIF, max 512 KB)', 'Logo Aziendale (PNG, JPEG, WebP o GIF, max 512 KB)')}
                   </label>
                   <input
+                    id="settings-field-6"
                     type="file"
-                    accept="image/*"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
                     onChange={(e) => handleLogoUpload(e, 'org')}
                     className="text-xs text-theme-secondary file:mr-2 file:py-1 file:px-2 file:rounded file:border file:border-theme file:text-xs file:bg-subtle file:text-theme-primary cursor-pointer"
                   />
+                  {orgLogoBase64 && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <img src={orgLogoBase64} alt={L('Current logo', 'Logo attuale')} className="h-8 max-w-[8rem] object-contain rounded border border-theme bg-subtle" />
+                      <button type="button" onClick={() => setOrgLogoBase64('')} className="btn-secondary px-2 py-1 text-xs text-red-400">
+                        {L('Remove Logo', 'Rimuovi Logo')}
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
               <div className="flex justify-end gap-2 pt-2 border-t border-theme-subtle">
@@ -780,26 +926,30 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                         </div>
                       )}
                       <div>
-                        <div className="font-bold text-xs text-theme-primary tracking-tight">{org.name}</div>
+                        <div className="font-bold text-xs text-theme-primary tracking-tight break-words">{org.name}</div>
                         <div className="text-[10px] text-theme-muted font-mono">{org.industry}</div>
                       </div>
                     </div>
-                    <div className="flex items-center space-x-1">
+                    {canOperate && <div className="flex items-center space-x-1">
                       <button
+                        type="button"
+                        aria-label={L(`Edit ${org.name}`, `Modifica ${org.name}`)}
                         onClick={() => startEditOrg(org)}
                         className="btn-secondary p-1 text-theme-secondary hover:text-theme-primary"
                         title={L('Edit', 'Modifica')}
                       >
                         <Edit3 className="w-3 h-3" />
                       </button>
-                      <button
+                      {isAdmin && <button
+                        type="button"
+                        aria-label={L(`Delete ${org.name}`, `Elimina ${org.name}`)}
                         onClick={() => promptDeleteOrg(org)}
                         className="btn-secondary p-1 text-red-400 hover:text-red-300"
                         title={L('Delete', 'Elimina')}
                       >
                         <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
+                      </button>}
+                    </div>}
                   </div>
                   <div className="text-[11px] text-theme-secondary space-y-1 pt-1">
                     <div className="font-mono text-[10px] text-theme-muted truncate">Scope: {org.target_scope}</div>
@@ -808,7 +958,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 </div>
                 <div className="flex items-center justify-between pt-2.5 mt-2 border-t border-theme-subtle text-[10px] font-mono text-theme-secondary">
                   <span>{org.scans_count || 0} {L('scans', 'scansioni')}</span>
-                  <span className="text-red-400 font-bold">{org.open_vulns_count || 0} {L('vulns', 'vulns')}</span>
+                  <span className="text-red-400 font-bold">{org.open_vulns_count || 0} {L('open findings', 'finding aperti')}</span>
                 </div>
               </div>
             ))}
@@ -817,17 +967,18 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
       )}
 
       {/* SECTION 2: BRANDING */}
-      {activeSection === 'branding' && (
+      {activeSection === 'branding' && isAdmin && (
         <form onSubmit={handleSaveBranding} className="card-industrial p-4 space-y-4 max-w-2xl">
           <h2 className="text-xs font-bold uppercase tracking-wider text-theme-secondary">
             {L('MSSP White-Label Customization', 'Personalizzazione White-Label MSSP')}
           </h2>
           <div className="space-y-3">
             <div>
-              <label className="block text-xs font-medium text-theme-secondary mb-1">
+              <label htmlFor="settings-field-7" className="block text-xs font-medium text-theme-secondary mb-1">
                 {L('Cybersecurity Firm / MSSP Name', 'Nome Società di Cybersecurity / MSSP')}
               </label>
               <input
+                id="settings-field-7"
                 type="text"
                 value={scannerName}
                 onChange={(e) => setScannerName(e.target.value)}
@@ -835,10 +986,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-theme-secondary mb-1">
+              <label htmlFor="settings-field-8" className="block text-xs font-medium text-theme-secondary mb-1">
                 {L('SOC Operations Email', 'Email Operazioni SOC')}
               </label>
               <input
+                id="settings-field-8"
                 type="email"
                 value={scannerEmail}
                 onChange={(e) => setScannerEmail(e.target.value)}
@@ -846,10 +998,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-theme-secondary mb-1">
+              <label htmlFor="settings-field-9" className="block text-xs font-medium text-theme-secondary mb-1">
                 {L('Corporate Website', 'Sito Web Istituzionale')}
               </label>
               <input
+                id="settings-field-9"
                 type="text"
                 value={scannerWebsite}
                 onChange={(e) => setScannerWebsite(e.target.value)}
@@ -857,10 +1010,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-theme-secondary mb-1">
+              <label htmlFor="settings-field-10" className="block text-xs font-medium text-theme-secondary mb-1">
                 {L('Confidential Report Footer', 'Footer Report Riservati')}
               </label>
               <textarea
+                id="settings-field-10"
                 rows={2}
                 value={scannerFooter}
                 onChange={(e) => setScannerFooter(e.target.value)}
@@ -868,19 +1022,28 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-theme-secondary mb-1">
-                {L('MSSP Logo', 'Logo MSSP')}
+              <label htmlFor="settings-field-11" className="block text-xs font-medium text-theme-secondary mb-1">
+                {L('MSSP Logo (PNG, JPEG, WebP or GIF, max 512 KB)', 'Logo MSSP (PNG, JPEG, WebP o GIF, max 512 KB)')}
               </label>
               <input
+                id="settings-field-11"
                 type="file"
-                accept="image/*"
+                accept="image/png,image/jpeg,image/webp,image/gif"
                 onChange={(e) => handleLogoUpload(e, 'scanner')}
                 className="text-xs text-theme-secondary file:mr-2 file:py-1 file:px-2 file:rounded file:border file:border-theme file:text-xs file:bg-subtle file:text-theme-primary cursor-pointer"
               />
+                  {scannerLogoBase64 && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <img src={scannerLogoBase64} alt={L('Current logo', 'Logo attuale')} className="h-8 max-w-[8rem] object-contain rounded border border-theme bg-subtle" />
+                      <button type="button" onClick={() => setScannerLogoBase64('')} className="btn-secondary px-2 py-1 text-xs text-red-400">
+                        {L('Remove Logo', 'Rimuovi Logo')}
+                      </button>
+                    </div>
+                  )}
             </div>
           </div>
           <div className="flex justify-end pt-2 border-t border-theme-subtle">
-            <button type="submit" className="btn-primary px-4 py-1.5 text-xs font-semibold">
+            <button type="submit" disabled={!profileLoaded} className="btn-primary px-4 py-1.5 text-xs font-semibold disabled:opacity-50">
               {brandingSaved ? L('Saved!', 'Salvato!') : L('Save Branding Settings', 'Salva Impostazioni Branding')}
             </button>
           </div>
@@ -888,19 +1051,20 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
       )}
 
       {/* SECTION 3: AI CONFIG */}
-      {activeSection === 'ai' && (
+      {activeSection === 'ai' && isAdmin && (
         <div className="card-industrial p-4 space-y-4 max-w-2xl">
           <h2 className="text-xs font-bold uppercase tracking-wider text-theme-secondary">
             {L('AI Purple Team Engine Configuration', 'Configurazione Motore AI Purple Team')}
           </h2>
           <div className="space-y-3">
             <div>
-              <label className="block text-xs font-medium text-theme-secondary mb-1">
+              <label htmlFor="settings-field-12" className="block text-xs font-medium text-theme-secondary mb-1">
                 {L('AI Provider', 'Provider AI')}
               </label>
               <select
+                id="settings-field-12"
                 value={aiProvider}
-                onChange={(e) => setAiProvider(e.target.value)}
+                onChange={(e) => handleAiProviderChange(e.target.value)}
                 className="input-industrial w-full px-2.5 py-1.5 text-xs"
               >
                 <option value="offline" className="bg-panel text-theme-primary">{L('Offline Heuristic Engine (Zero External Data)', 'Motore Euristico Offline (Zero Dati Esterni)')}</option>
@@ -912,7 +1076,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
             </div>
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="block text-xs font-medium text-theme-secondary">
+                <label htmlFor="ai-api-key" className="block text-xs font-medium text-theme-secondary">
                   API Key
                 </label>
                 {hasSavedAiKey && (
@@ -923,11 +1087,13 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               </div>
               <div className="flex items-center space-x-2">
                 <input
+                  id="ai-api-key"
                   type="password"
+                  autoComplete="off"
                   value={aiApiKey}
                   onChange={(e) => setAiApiKey(e.target.value)}
                   placeholder={
-                    hasSavedAiKey
+                    hasSavedAiKey && !needsAiKey
                       ? L('Leave blank to keep stored key, or enter a new key', 'Lascia vuoto per mantenere la chiave o inseriscine una nuova')
                       : 'sk-... / AIza...'
                   }
@@ -945,25 +1111,35 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                   </button>
                 )}
               </div>
+              {needsAiKey && hasSavedAiKey && (
+                <p className="text-[11px] text-amber-400 mt-1">
+                  {L(
+                    'The saved key belongs to the previous provider or address: type the key for the new one.',
+                    'La chiave salvata appartiene al provider o indirizzo precedente: inserisci quella per il nuovo.'
+                  )}
+                </p>
+              )}
             </div>
             <div>
-              <label className="block text-xs font-medium text-theme-secondary mb-1">
-                {L('Model', 'Modello')}
+              <label htmlFor="settings-field-13" className="block text-xs font-medium text-theme-secondary mb-1">
+                {L('Model (blank = default of the provider)', 'Modello (vuoto = predefinito del provider)')}
               </label>
               <input
+                id="settings-field-13"
                 type="text"
                 value={aiModel}
                 onChange={(e) => setAiModel(e.target.value)}
-                placeholder="gemini-2.5-flash / gpt-4o / claude-3-7-sonnet"
+                placeholder={{ gemini: 'gemini-2.5-flash', openai: 'gpt-4o', anthropic: 'claude-opus-5-6', ollama: 'llama3' }[aiProvider] || ''}
                 className="input-industrial w-full px-2.5 py-1.5 text-xs font-mono"
               />
             </div>
             {aiProvider === 'ollama' && (
               <div>
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
+                <label htmlFor="settings-field-14" className="block text-xs font-medium text-theme-secondary mb-1">
                   Base URL Ollama
                 </label>
                 <input
+                  id="settings-field-14"
                   type="text"
                   value={aiBaseUrl}
                   onChange={(e) => setAiBaseUrl(e.target.value)}
@@ -975,7 +1151,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
           </div>
 
           {aiTestResult && (
-            <div className={`p-2.5 rounded border text-xs flex items-center gap-2 ${aiTestResult.success ? 'bg-emerald-950/20 border-emerald-500/40 text-emerald-400' : 'bg-red-950/20 border-red-500/40 text-red-400'}`}>
+            <div role="status" className={`p-2.5 rounded border text-xs flex items-center gap-2 ${aiTestResult.success ? 'bg-emerald-950/20 border-emerald-500/40 text-emerald-400' : 'bg-red-950/20 border-red-500/40 text-red-400'}`}>
               {aiTestResult.success ? <CheckCircle2 className="w-4 h-4 shrink-0" /> : <AlertCircle className="w-4 h-4 shrink-0" />}
               <span>{aiTestResult.message}</span>
             </div>
@@ -985,22 +1161,25 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
             <button
               type="button"
               onClick={handleTestAI}
-              disabled={isTestingAI}
-              className="btn-secondary px-3 py-1.5 text-xs font-medium flex items-center space-x-1.5"
+              disabled={isTestingAI || !profileLoaded}
+              className="disabled:opacity-50 btn-secondary px-3 py-1.5 text-xs font-medium flex items-center space-x-1.5"
             >
               {isTestingAI && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
               <span>{isTestingAI ? L('Testing...', 'Test in corso...') : L('Test Connection', 'Testa Connessione')}</span>
             </button>
             <button
               type="button"
+              disabled={!profileLoaded}
               onClick={handleSaveAIConfig}
-              className="btn-primary px-4 py-1.5 text-xs font-semibold"
+              className="disabled:opacity-50 btn-primary px-4 py-1.5 text-xs font-semibold"
             >
               {L('Save Configuration', 'Salva Configurazione')}
             </button>
           </div>
         </div>
       )}
+
+      {activeSection === 'notifications' && isAdmin && <NotificationSettings profile={scannerProfile} onSaved={onRefreshData} />}
 
       {/* SECTION 4: ENGINES */}
       {activeSection === 'engines' && (
@@ -1010,7 +1189,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               <h2 className="text-xs font-bold uppercase tracking-wider text-theme-secondary">
                 {L('Scanning Engines Status', 'Stato Motori di Scansione')}
               </h2>
-              {(!engineStatus.nmap.available ||
+              {isAdmin && engineStatusLoaded && (!engineStatus.nmap.available ||
                 !engineStatus.nuclei.available ||
                 !engineStatus.zap?.available ||
                 !engineStatus.tor?.installed ||
@@ -1036,6 +1215,12 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               )}
             </div>
 
+            {!engineStatusLoaded && (
+              <p role="alert" className="text-xs text-amber-400">
+                {L('Engine status not available: what is shown below is not verified.', 'Stato dei motori non disponibile: quanto mostrato sotto non è verificato.')}
+              </p>
+            )}
+
             {engineStatus.bootstrap?.running && (
               <div className="p-2.5 rounded border border-theme-accent/50 bg-subtle text-xs text-theme-primary flex items-center space-x-2">
                 <Loader2 className="w-4 h-4 animate-spin text-theme-accent shrink-0" />
@@ -1049,7 +1234,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
             )}
 
             <div className="space-y-2">
-              <div className="p-3 rounded border border-theme bg-subtle flex items-center justify-between gap-2">
+              <div className="p-3 rounded border border-theme bg-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
                   <div className="text-xs font-bold text-theme-primary">Nmap Engine</div>
                   <div className="text-[11px] text-theme-secondary">
@@ -1072,7 +1257,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                       ? L('INSTALLING...', 'INSTALLAZIONE...')
                       : L('NOT FOUND', 'NON TROVATO')}
                   </span>
-                  {!engineStatus.nmap.available && (
+                  {isAdmin && !engineStatus.nmap.available && (
                     <button
                       type="button"
                       onClick={() => handleInstallEngine('nmap')}
@@ -1086,7 +1271,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 </div>
               </div>
 
-              <div className="p-3 rounded border border-theme bg-subtle flex items-center justify-between gap-2">
+              <div className="p-3 rounded border border-theme bg-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
                   <div className="text-xs font-bold text-theme-primary">Nuclei Template Engine</div>
                   <div className="text-[11px] text-theme-secondary">
@@ -1109,7 +1294,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                       ? L('INSTALLING...', 'INSTALLAZIONE...')
                       : L('NOT CONFIGURED', 'NON CONFIGURATO')}
                   </span>
-                  {!engineStatus.nuclei.available && (
+                  {isAdmin && !engineStatus.nuclei.available && (
                     <button
                       type="button"
                       onClick={() => handleInstallEngine('nuclei')}
@@ -1123,7 +1308,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 </div>
               </div>
 
-              <div className="p-3 rounded border border-theme bg-subtle flex items-center justify-between gap-2">
+              <div className="p-3 rounded border border-theme bg-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
                   <div className="text-xs font-bold text-theme-primary">OWASP ZAP Web Scanner</div>
                   <div className="text-[11px] text-theme-secondary">
@@ -1146,7 +1331,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                       ? L('INSTALLING...', 'INSTALLAZIONE...')
                       : L('NOT CONFIGURED', 'NON CONFIGURATO')}
                   </span>
-                  {!engineStatus.zap?.available && (
+                  {isAdmin && !engineStatus.zap?.available && (
                     <button
                       type="button"
                       onClick={() => handleInstallEngine('zap')}
@@ -1168,7 +1353,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                   </div>
                   <div className="text-[11px] text-theme-secondary">
                     {engineStatus.tor?.installed
-                      ? `${L('Version:', 'Versione:')} ${engineStatus.tor.version || 'Tor Expert Bundle'} • ${engineStatus.tor.running ? `Running (${engineStatus.tor.proxy_url})` : L('Ready on demand (127.0.0.1:19050)', 'Pronto su richiesta (127.0.0.1:19050)')}`
+                      ? `${L('Version:', 'Versione:')} ${engineStatus.tor.version || 'Tor Expert Bundle'} • ${engineStatus.tor.running ? `${L('Running', 'In funzione')} (${engineStatus.tor.proxy_url})` : L('Ready on demand (127.0.0.1:19050)', 'Pronto su richiesta (127.0.0.1:19050)')}`
                       : (engineStatus.bootstrap?.engines?.tor?.message || L('Embedded Tor Expert Bundle — auto-installs in bin/tor/ for Onion Routing & .onion scanning', 'Tor Expert Bundle integrato — scaricato automaticamente in bin/tor/ per Onion Routing e .onion'))}
                     {torExitInfo?.ip && (
                       <span className="ml-2 font-mono text-emerald-400">
@@ -1195,7 +1380,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                       ? L('INSTALLING...', 'INSTALLAZIONE...')
                       : L('NOT INSTALLED', 'NON INSTALLATO')}
                   </span>
-                  {!engineStatus.tor?.installed ? (
+                  {!isAdmin ? null : !engineStatus.tor?.installed ? (
                     <button
                       type="button"
                       onClick={() => handleInstallEngine('tor')}
@@ -1277,7 +1462,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                   installLabel: L('Install Takeover DB', 'Installa Takeover DB'),
                 },
               ].map((eng) => (
-                <div key={eng.key} className="p-3 rounded border border-theme bg-subtle flex items-center justify-between gap-2">
+                <div key={eng.key} className="p-3 rounded border border-theme bg-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <div className="text-xs font-bold text-theme-primary">{eng.title}</div>
                     <div className="text-[11px] text-theme-secondary">
@@ -1300,7 +1485,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                         ? L('INSTALLING...', 'INSTALLAZIONE...')
                         : L('NOT CONFIGURED', 'NON CONFIGURATO')}
                     </span>
-                    {!eng.statusObj?.available && (
+                    {isAdmin && !eng.statusObj?.available && (
                       <button
                         type="button"
                         onClick={() => handleInstallEngine(eng.key)}
@@ -1326,10 +1511,10 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
 
       {/* SECTION 5: SECURITY & 2FA ADMIN */}
       {activeSection === 'security' && (
-        <div className="space-y-4 max-w-2xl">
+        <div className="space-y-4 max-w-5xl">
           {/* 2FA Card */}
           <div className="card-industrial p-4 space-y-3">
-            <div className="flex items-center justify-between border-b border-theme-subtle pb-2">
+            <div className="flex items-center gap-3 justify-between border-b border-theme-subtle pb-2">
               <div>
                 <h2 className="text-xs font-bold uppercase tracking-wider text-theme-secondary flex items-center space-x-2">
                   <Lock className="w-3.5 h-3.5 text-theme-accent" />
@@ -1337,8 +1522,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 </h2>
                 <p className="text-xs text-theme-muted mt-0.5">
                   {L(
-                    'Protect administrator access by requiring a time-based code generated in Google Authenticator, Authy, or Microsoft Authenticator.',
-                    "Proteggi l'accesso amministratore richiedendo un codice temporaneo generato su Google Authenticator, Authy o Microsoft Authenticator."
+                    'Protect your account by requiring a time-based code generated in Google Authenticator, Authy, or Microsoft Authenticator.',
+                    "Proteggi il tuo account richiedendo un codice temporaneo generato su Google Authenticator, Authy o Microsoft Authenticator."
                   )}
                 </p>
               </div>
@@ -1370,16 +1555,13 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                     </div>
 
                     <div className="flex flex-col sm:flex-row items-center gap-4">
-                      {/* SVG or Data-URI QR Code */}
-                      <div className="w-44 h-44 p-2 bg-white rounded border border-theme shrink-0 flex items-center justify-center">
-                        {setupData.qr_svg.startsWith('data:') ? (
-                          <img src={setupData.qr_svg} alt="QR Code 2FA" className="w-full h-full object-contain" />
-                        ) : (
-                          <div 
-                            dangerouslySetInnerHTML={{ __html: setupData.qr_svg }} 
-                            className="w-full h-full flex items-center justify-center [&>svg]:w-full [&>svg]:h-full"
-                          />
-                        )}
+                                            <div className="w-44 h-44 p-2 bg-white rounded border border-theme shrink-0 flex items-center justify-center">
+                        {/* As an image: markup inside an SVG image cannot run */}
+                        <img
+                          src={setupData.qr_svg.startsWith('data:') ? setupData.qr_svg : `data:image/svg+xml;charset=utf-8,${encodeURIComponent(setupData.qr_svg)}`}
+                          alt={L('QR code for the authenticator app', "Codice QR per l'app di autenticazione")}
+                          className="w-full h-full object-contain"
+                        />
                       </div>
 
                       <div className="space-y-2 text-xs">
@@ -1390,19 +1572,23 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                           )}
                         </p>
                         <div className="flex items-center space-x-2">
-                          <code className="p-1.5 rounded bg-panel border border-theme text-theme-primary font-mono text-xs select-all">
+                          <code className="break-all p-1.5 rounded bg-panel border border-theme text-theme-primary font-mono text-xs select-all">
                             {setupData.secret}
                           </code>
                           <button
                             type="button"
-                            onClick={() => {
-                              navigator.clipboard.writeText(setupData.secret);
+                            onClick={async () => {
+                              if (!(await copyText(setupData.secret))) {
+                                showToast(L('Copy failed: select the key by hand.', 'Copia non riuscita: seleziona la chiave a mano.'), 'warning');
+                                return;
+                              }
                               setIsCopiedSecret(true);
                               setTimeout(() => setIsCopiedSecret(false), 2000);
                               showToast(L('Base32 key copied.', 'Chiave Base32 copiata.'), 'info');
                             }}
                             className="btn-secondary p-1.5"
                             title={L('Copy key', 'Copia chiave')}
+                            aria-label={L('Copy key', 'Copia chiave')}
                           >
                             <Copy className="w-3.5 h-3.5" />
                           </button>
@@ -1412,12 +1598,15 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                     </div>
 
                     <form onSubmit={handleConfirm2FA} className="pt-2 border-t border-theme-subtle space-y-2">
-                      <label className="block text-xs font-semibold text-theme-primary">
+                      <label htmlFor="totp-confirm" className="block text-xs font-semibold text-theme-primary">
                         {L("2. Enter the 6-digit code to confirm activation:", "2. Inserisci il codice a 6 cifre per confermare l'attivazione:")}
                       </label>
                       <div className="flex items-center space-x-2 max-w-xs">
                         <input
+                          id="totp-confirm"
                           type="text"
+                          inputMode="numeric"
+                          autoComplete="one-time-code"
                           maxLength={6}
                           value={totpVerifyCode}
                           onChange={(e) => setTotpVerifyCode(e.target.value.replace(/\D/g, ''))}
@@ -1437,8 +1626,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               <form onSubmit={handleDisable2FA} className="space-y-3 pt-2">
                 <p className="text-xs text-theme-secondary">
                   {L(
-                    "Your account is currently protected with 2FA TOTP. To disable it, enter your administrator password and current 6-digit OTP code:",
-                    "Il tuo account è attualmente protetto con 2FA TOTP. Per disattivarlo, inserisci la password amministratore e il codice OTP corrente:"
+                    "Your account is currently protected with 2FA TOTP. To disable it, enter your password and the current 6-digit OTP code:",
+                    "Il tuo account è attualmente protetto con 2FA TOTP. Per disattivarlo, inserisci la tua password e il codice OTP corrente:"
                   )}
                 </p>
                 <div className="flex flex-wrap items-center gap-2 max-w-md">
@@ -1446,13 +1635,18 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                     type="password"
                     value={disablePassword}
                     onChange={(e) => setDisablePassword(e.target.value)}
-                    placeholder={L('Administrator Password', 'Password Amministratore')}
+                    placeholder={L('Your password', 'La tua password')}
+                    aria-label={L('Your password', 'La tua password')}
+                    autoComplete="current-password"
                     className="input-industrial px-3 py-1.5 text-xs flex-1 min-w-[160px]"
                     required
                   />
                   <input
                     type="text"
                     maxLength={6}
+                    inputMode="numeric"
+                    aria-label={L('6-digit code', 'Codice a 6 cifre')}
+                    autoComplete="one-time-code"
                     value={disableTotpCode}
                     onChange={(e) => setDisableTotpCode(e.target.value.replace(/\D/g, ''))}
                     placeholder="000000"
@@ -1474,16 +1668,18 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
           <form onSubmit={handleChangePassword} className="card-industrial p-4 space-y-3">
             <h2 className="text-xs font-bold uppercase tracking-wider text-theme-secondary flex items-center space-x-2">
               <KeyRound className="w-3.5 h-3.5 text-theme-accent" />
-              <span>{L('Change Operator Account Password', 'Cambio Password Account Operatore')}</span>
+              <span>{L('Change Your Password', 'Cambia la Tua Password')}</span>
             </h2>
 
             <div className="space-y-2.5 max-w-sm">
               <div>
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
+                <label htmlFor="settings-field-15" className="block text-xs font-medium text-theme-secondary mb-1">
                   {L('Current Password', 'Password Attuale')}
                 </label>
                 <input
+                  id="settings-field-15"
                   type="password"
+                  autoComplete="current-password"
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
                   placeholder="••••••••"
@@ -1493,11 +1689,14 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
-                  {L('New Password', 'Nuova Password')}
+                <label htmlFor="settings-field-16" className="block text-xs font-medium text-theme-secondary mb-1">
+                  {L(`New Password (min ${MIN_PASSWORD_LENGTH} characters)`, `Nuova Password (min ${MIN_PASSWORD_LENGTH} caratteri)`)}
                 </label>
                 <input
+                  id="settings-field-16"
                   type="password"
+                  autoComplete="new-password"
+                  minLength={MIN_PASSWORD_LENGTH}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   placeholder={L('New secure password', 'Nuova password sicura')}
@@ -1507,11 +1706,13 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
+                <label htmlFor="settings-field-17" className="block text-xs font-medium text-theme-secondary mb-1">
                   {L('Confirm New Password', 'Conferma Nuova Password')}
                 </label>
                 <input
+                  id="settings-field-17"
                   type="password"
+                  autoComplete="new-password"
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder={L('Repeat new password', 'Ripeti nuova password')}
@@ -1531,11 +1732,18 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               </button>
             </div>
           </form>
+
+          {isAdmin && (
+            <>
+              <UsersPanel currentUsername={currentUser?.username} onChanged={refreshAudit} />
+              <AuditLogPanel refreshKey={auditRefresh} />
+            </>
+          )}
         </div>
       )}
 
       {/* SECTION 6: DATABASE & RESET */}
-      {activeSection === 'database' && (
+      {activeSection === 'database' && isAdmin && (
         <div className="card-industrial p-4 space-y-4 max-w-2xl">
           <h2 className="text-xs font-bold uppercase tracking-wider text-theme-secondary flex items-center space-x-2">
             <Database className="w-3.5 h-3.5 text-theme-accent" />
@@ -1544,19 +1752,19 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
 
           <p className="text-xs text-theme-secondary leading-relaxed">
             {L(
-              'These options allow you to clear operational scan data or restore demo sample datasets without native browser dialogs.',
-              'Queste opzioni consentono di azzerare i dati operativi di scansione o ripristinare il set di dati dimostrativi senza dialoghi nativi del browser.'
+              'Clear operational scan data or load demo sample data. Make a backup first: deletions cannot be undone.',
+              'Azzera i dati operativi di scansione o carica dati dimostrativi. Fai prima un backup: le eliminazioni non si possono annullare.'
             )}
           </p>
 
           <div className="space-y-3 pt-1">
             <div className="p-3 rounded border border-theme bg-subtle flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
-                <div className="text-xs font-bold text-theme-primary">{L('Restore Demo Data', 'Ripristina Dati Demo')}</div>
+                <div className="text-xs font-bold text-theme-primary">{L('Load Demo Organizations', 'Carica Organizzazioni Demo')}</div>
                 <div className="text-[11px] text-theme-secondary">
                   {L(
-                    'Regenerates demo client organizations, sample scans, and typical Purple Team findings.',
-                    'Rigenera le organizzazioni cliente demo, le scansioni di esempio e i finding tipici Purple Team.'
+                    'Adds the sample client organizations. Existing data is not touched.',
+                    'Aggiunge le organizzazioni cliente di esempio. I dati esistenti non vengono toccati.'
                   )}
                 </div>
               </div>
@@ -1565,23 +1773,23 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 onClick={() => {
                   setConfirmModal({
                     isOpen: true,
-                    title: L('Restore Demo Data', 'Ripristina Dati Demo'),
+                    title: L('Load Demo Organizations', 'Carica Organizzazioni Demo'),
                     description: L(
-                      'Do you want to reinitialize the database with UrielScan demo clients and sample scans?',
-                      'Vuoi reinizializzare il database inserendo i clienti e le scansioni dimostrative di UrielScan?'
+                      'The sample organizations will be added to the ones already present.',
+                      'Le organizzazioni di esempio verranno aggiunte a quelle già presenti.'
                     ),
-                    confirmText: L('Restore Demo', 'Ripristina Demo'),
+                    confirmText: L('Load Demo', 'Carica Demo'),
                     isDestructive: false,
                     action: async () => {
                       await api.seedDemoData();
                       await onRefreshData();
-                      showToast(L('Demo data restored successfully.', 'Dati demo ripristinati con successo.'), 'success');
+                      showToast(L('Demo organizations added.', 'Organizzazioni demo aggiunte.'), 'success');
                     },
                   });
                 }}
                 className="btn-secondary px-3 py-1.5 text-xs font-semibold shrink-0"
               >
-                {L('Restore Demo', 'Ripristina Demo')}
+                {L('Load Demo', 'Carica Demo')}
               </button>
             </div>
 
@@ -1590,8 +1798,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 <div className="text-xs font-bold text-theme-primary">{L('Clear Scans & Results', 'Svuota Scansioni & Risultati')}</div>
                 <div className="text-[11px] text-theme-secondary">
                   {L(
-                    'Deletes all scans, findings, logs, and reports, keeping client organizations and profiles intact.',
-                    'Elimina tutte le scansioni, i finding, i log e i report, mantenendo intatte le organizzazioni clienti e i profili.'
+                    'Deletes all scans, findings, logs, and reports, keeping client organizations, schedules, probes and settings.',
+                    'Elimina tutte le scansioni, i finding, i log e i report, mantenendo organizzazioni clienti, pianificazioni, sonde e impostazioni.'
                   )}
                 </div>
               </div>
@@ -1602,8 +1810,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                     isOpen: true,
                     title: L('Delete Scans & Operational Data', 'Elimina Scansioni & Dati Operativi'),
                     description: L(
-                      'All completed scans and their discovered vulnerabilities will be permanently removed.',
-                      'Tutte le scansioni eseguite e le relative vulnerabilità scoperte verranno rimosse in modo irreversibile.'
+                      'All scans, findings and reports will be permanently removed; scans in progress are stopped. Schedules stay active and will create new scans.',
+                      'Tutte le scansioni, i finding e i report verranno rimossi definitivamente; le scansioni in corso vengono fermate. Le pianificazioni restano attive e creeranno nuove scansioni.'
                     ),
                     confirmText: L('Clear Scans', 'Svuota Scansioni'),
                     isDestructive: true,
@@ -1625,8 +1833,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 <div className="text-xs font-bold text-red-400">{L('Total Database Reset', 'Reset Totale Database')}</div>
                 <div className="text-[11px] text-theme-secondary">
                   {L(
-                    'Completely wipes the entire database (Organizations, Scans, Findings, Reports, and Schedules).',
-                    "Azzera completamente l'intero archivio (Organizzazioni, Scansioni, Finding, Report e Schedulazioni)."
+                    'Completely wipes the entire database (organizations, scans, findings, reports, schedules, probes and cloud profiles). Users and settings stay.',
+                    "Azzera completamente l'intero archivio (organizzazioni, scansioni, finding, report, pianificazioni, sonde e profili cloud). Utenti e impostazioni restano."
                   )}
                 </div>
               </div>
@@ -1637,8 +1845,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                     isOpen: true,
                     title: L('WARNING: Complete Database Reset', 'ATTENZIONE: Reset Completo del Database'),
                     description: L(
-                      'You are about to delete ALL organizations, scans, reports, and schedules. This operation cannot be undone.',
-                      'Stai per eliminare TUTTE le organizzazioni, scansioni, report e pianificazioni. Questa operazione non può essere annullata.'
+                      'You are about to delete ALL organizations, scans, reports, schedules, remote probes and cloud profiles. This operation cannot be undone.',
+                      'Stai per eliminare TUTTE le organizzazioni, scansioni, report, pianificazioni, sonde remote e profili cloud. Questa operazione non può essere annullata.'
                     ),
                     confirmText: L('Reset All', 'Azzera Tutto'),
                     isDestructive: true,
@@ -1689,7 +1897,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
           </div>
 
           {/* Form to register a new probe */}
-          <form onSubmit={handleCreateProbe} className="card-industrial p-4 space-y-3">
+          {isAdmin && <form onSubmit={handleCreateProbe} className="card-industrial p-4 space-y-3">
             <div className="flex items-center justify-between border-b border-theme-subtle pb-2">
               <h3 className="text-xs font-bold uppercase tracking-wider text-theme-primary flex items-center space-x-2">
                 <Plus className="w-3.5 h-3.5 text-theme-accent" />
@@ -1702,10 +1910,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
 
             <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
               <div>
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
+                <label htmlFor="settings-field-18" className="block text-xs font-medium text-theme-secondary mb-1">
                   {L('Assign to Organization *', 'Assegna a Organizzazione *')}
                 </label>
                 <select
+                  id="settings-field-18"
                   value={probeOrgId || organizations[0]?.id || ''}
                   onChange={(e) => setProbeOrgId(e.target.value)}
                   className="input-industrial w-full px-2.5 py-1.5 text-xs"
@@ -1719,10 +1928,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
+                <label htmlFor="settings-field-19" className="block text-xs font-medium text-theme-secondary mb-1">
                   {L('Probe Server URL', 'URL Server Sonda')}
                 </label>
                 <input
+                  id="settings-field-19"
                   type="text"
                   value={probeServerUrl}
                   onChange={(e) => setProbeServerUrl(e.target.value)}
@@ -1732,11 +1942,12 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               </div>
 
               <div className="md:col-span-2">
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
+                <label htmlFor="settings-field-20" className="block text-xs font-medium text-theme-secondary mb-1">
                   {L('Probe Name / Location Identifier *', 'Nome Sonda / Identificatore Sede *')}
                 </label>
                 <div className="flex items-center space-x-2">
                   <input
+                    id="settings-field-20"
                     type="text"
                     required
                     value={probeName}
@@ -1755,10 +1966,10 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 </div>
               </div>
             </div>
-          </form>
+          </form>}
 
           {/* Clean Download Card upon Probe Creation */}
-          {newlyCreatedProbe && (
+          {newlyCreatedProbe && isAdmin && (
             <div className="p-4 rounded border-2 border-emerald-500/60 bg-emerald-950/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="space-y-0.5">
                 <div className="flex items-center space-x-2 text-emerald-400 font-bold text-xs uppercase tracking-wider">
@@ -1776,7 +1987,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => handlePrepareInstaller(newlyCreatedProbe.id, 'windows_msi', newlyCreatedProbe.token)}
+                  onClick={() => handlePrepareInstaller(String(newlyCreatedProbe.id), 'windows_msi')}
                   disabled={downloadingInstallerKey !== null}
                   className="btn-primary px-3.5 py-2 text-xs font-semibold flex items-center space-x-1.5"
                 >
@@ -1789,7 +2000,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => handlePrepareInstaller(newlyCreatedProbe.id, 'linux_sh', newlyCreatedProbe.token)}
+                  onClick={() => handlePrepareInstaller(String(newlyCreatedProbe.id), 'linux_sh')}
                   disabled={downloadingInstallerKey !== null}
                   className="btn-secondary px-3.5 py-2 text-xs font-semibold flex items-center space-x-1.5"
                 >
@@ -1805,6 +2016,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                   onClick={() => setNewlyCreatedProbe(null)}
                   className="text-theme-muted hover:text-theme-primary text-xs px-2 py-1.5"
                   title={L('Dismiss', 'Chiudi')}
+                  aria-label={L('Dismiss', 'Chiudi')}
                 >
                   ×
                 </button>
@@ -1816,7 +2028,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-bold uppercase tracking-wider text-theme-secondary">
-                {L(`Enrolled Remote Probes (${agents.length})`, `Sonde Remote Attive (${agents.length})`)}
+                {L(`Enrolled Remote Probes (${agents.length})`, `Sonde Remote Registrate (${agents.length})`)}
               </h3>
               <button
                 type="button"
@@ -1824,18 +2036,21 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 disabled={isLoadingAgents}
                 className="btn-secondary p-1 text-theme-secondary hover:text-theme-primary"
                 title={L('Refresh Probes', 'Aggiorna Sonde')}
+                aria-label={L('Refresh Probes', 'Aggiorna Sonde')}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isLoadingAgents ? 'animate-spin' : ''}`} />
               </button>
             </div>
 
-            {agents.length === 0 ? (
+            {agentsError && <p role="alert" className="text-xs text-red-400">{agentsError}</p>}
+
+            {agents.length === 0 && (agentsError || isLoadingAgents) ? null : agents.length === 0 ? (
               <div className="card-industrial p-8 text-center text-xs text-theme-muted font-mono space-y-2">
                 <Radio className="w-8 h-8 mx-auto text-theme-muted/50" />
                 <p>
                   {L(
-                    'No remote probes registered yet. Generate a probe token above to deploy your first probe.',
-                    'Nessuna sonda remota registrata. Genera un token per distribuire la prima sonda.'
+                    'No remote probes registered yet.',
+                    'Nessuna sonda remota registrata.'
                   )}
                 </p>
               </div>
@@ -1881,7 +2096,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                           <td className="p-2.5">
                             <div className="font-bold text-theme-primary">{agent.name}</div>
                             <div className="text-[10px] font-mono text-theme-muted mt-0.5">
-                              Prefix: <span className="text-theme-secondary">{agent.token_prefix || '—'}...</span>
+                              {L('Key prefix:', 'Prefisso chiave:')} <span className="text-theme-secondary">{agent.token_prefix || '—'}...</span>
                               {agent.version && <span className="ml-2">v{agent.version}</span>}
                             </div>
                           </td>
@@ -1945,11 +2160,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                           </td>
 
                           <td className="p-2.5 whitespace-nowrap font-mono text-[11px] text-theme-secondary">
-                            {agent.last_seen ? new Date(agent.last_seen).toLocaleString(locale) : L('Never', 'Mai')}
+                            {formatDateTime(agent.last_seen, locale, L('Never', 'Mai'))}
                           </td>
 
                           <td className="p-2.5 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center space-x-1.5 relative">
+                            {isAdmin && <div className="inline-flex items-center space-x-1.5 relative">
                               <div className="relative">
                                 <button
                                   type="button"
@@ -1966,6 +2181,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                                   }}
                                   disabled={downloadingInstallerKey !== null}
                                   className="btn-secondary px-2 py-1 text-[11px] font-semibold inline-flex items-center space-x-1"
+                                  aria-haspopup="menu"
+                                  aria-expanded={openInstallerMenu?.agentId === agent.id}
                                   title={L('Download self-contained installer (.msi / .sh)', 'Scarica installer autoconclusivo (.msi / .sh)')}
                                 >
                                   {downloadingInstallerKey?.startsWith(`${agent.id}:`) ? (
@@ -1980,13 +2197,16 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                                 {openInstallerMenu?.agentId === agent.id &&
                                   createPortal(
                                     <div
+                                      role="menu"
                                       onClick={(e) => e.stopPropagation()}
                                       style={{ top: openInstallerMenu.top, right: openInstallerMenu.right }}
                                       className="fixed w-44 bg-panel border border-theme rounded shadow-2xl z-[9999] py-1 text-left"
                                     >
                                       <button
                                         type="button"
-                                        onClick={() => handlePrepareInstaller(agent.id, 'windows_msi')}
+                                        role="menuitem"
+                                        onClick={() => handlePrepareInstaller(String(agent.id), 'windows_msi')}
+                                        autoFocus
                                         className="w-full px-3 py-1.5 text-xs text-theme-primary hover:bg-hover transition flex items-center justify-between cursor-pointer"
                                       >
                                         <span>Windows Installer</span>
@@ -1994,7 +2214,8 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                                       </button>
                                       <button
                                         type="button"
-                                        onClick={() => handlePrepareInstaller(agent.id, 'linux_sh')}
+                                        role="menuitem"
+                                        onClick={() => handlePrepareInstaller(String(agent.id), 'linux_sh')}
                                         className="w-full px-3 py-1.5 text-xs text-theme-primary hover:bg-hover transition flex items-center justify-between cursor-pointer"
                                       >
                                         <span>Linux Installer</span>
@@ -2010,10 +2231,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                                 onClick={() => promptDeleteProbe(agent)}
                                 className="btn-secondary p-1 text-red-400 hover:text-red-300"
                                 title={L('Revoke Probe', 'Revoca Sonda')}
+                                aria-label={L(`Revoke ${agent.name}`, `Revoca ${agent.name}`)}
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
-                            </div>
+                            </div>}
                           </td>
                         </tr>
                       );
@@ -2028,21 +2250,29 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
 
       {/* Probe Installer & Silent RMM Deployment Modal */}
       {installerPackage && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs">
-          <div className="card-industrial w-full max-w-2xl p-5 space-y-4 shadow-2xl border border-theme">
+        <div className="fixed inset-0 !mt-0 z-50 flex items-center justify-center p-4 bg-black/75">
+          <div
+            ref={installerDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="installer-title"
+            tabIndex={-1}
+            className="card-industrial w-full max-w-2xl max-h-[90vh] overflow-y-auto p-4 sm:p-5 space-y-4 shadow-2xl border border-theme"
+          >
             <div className="flex items-start justify-between gap-3 border-b border-theme-subtle pb-3">
               <div>
                 <div className="text-[10px] font-mono font-bold uppercase tracking-wider text-theme-accent flex items-center space-x-1.5">
                   <Terminal className="w-3.5 h-3.5" />
                   <span>{L('Probe Installer & RMM Deployment', 'Installer Sonda & Deploy Silenzioso RMM')}</span>
                 </div>
-                <h3 className="text-sm font-bold text-theme-primary mt-0.5">
+                <h3 id="installer-title" className="text-sm font-bold text-theme-primary mt-0.5 break-all">
                   {installerPackage.agent_name} — <span className="font-mono text-theme-accent">{installerPackage.filename}</span>
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setInstallerPackage(null)}
+                aria-label={L('Close', 'Chiudi')}
                 className="text-theme-muted hover:text-theme-primary text-sm px-2 py-0.5 rounded bg-subtle border border-theme"
               >
                 ×
@@ -2055,10 +2285,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 <button
                   type="button"
                   disabled={downloadingInstallerKey !== null}
-                  onClick={() => handlePrepareInstaller(String(installerPackage.agent_id), 'windows_msi')}
+                  aria-pressed={installerPackage.platform === 'windows_msi'}
+                  onClick={() => handlePrepareInstaller(String(installerPackage.agent_id), 'windows_msi', installerInsecure)}
                   className={`px-3 py-1.5 text-xs font-semibold rounded transition cursor-pointer ${
                     installerPackage.platform === 'windows_msi'
-                      ? 'bg-panel text-theme-accent shadow-xs'
+                      ? 'bg-panel text-theme-accent shadow-sm'
                       : 'text-theme-secondary hover:text-theme-primary'
                   }`}
                 >
@@ -2067,10 +2298,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 <button
                   type="button"
                   disabled={downloadingInstallerKey !== null}
-                  onClick={() => handlePrepareInstaller(String(installerPackage.agent_id), 'linux_sh')}
+                  aria-pressed={installerPackage.platform === 'linux_sh'}
+                  onClick={() => handlePrepareInstaller(String(installerPackage.agent_id), 'linux_sh', installerInsecure)}
                   className={`px-3 py-1.5 text-xs font-semibold rounded transition cursor-pointer ${
                     installerPackage.platform === 'linux_sh'
-                      ? 'bg-panel text-theme-accent shadow-xs'
+                      ? 'bg-panel text-theme-accent shadow-sm'
                       : 'text-theme-secondary hover:text-theme-primary'
                   }`}
                 >
@@ -2092,12 +2324,9 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               <input
                 type="checkbox"
                 checked={installerInsecure}
-                onChange={(e) => {
-                  const next = e.target.checked;
-                  setInstallerInsecure(next);
-                  handlePrepareInstaller(String(installerPackage.agent_id), installerPackage.platform, undefined, next);
-                }}
-                className="rounded border-theme bg-panel accent-violet-500"
+                disabled={downloadingInstallerKey !== null}
+                onChange={(e) => handlePrepareInstaller(String(installerPackage.agent_id), installerPackage.platform, e.target.checked)}
+                className="rounded border-theme bg-panel accent-theme-accent"
               />
               <span>
                 {L(
@@ -2107,6 +2336,15 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
               </span>
             </label>
 
+            {installerInsecure && (
+              <p className="text-[11px] text-amber-400">
+                {L(
+                  'Without this check, anyone on the network path could read the probe key and the results. Prefer a valid certificate.',
+                  'Senza questa verifica, chiunque si trovi sul percorso di rete potrebbe leggere la chiave della sonda e i risultati. Preferisci un certificato valido.'
+                )}
+              </p>
+            )}
+
             {/* Direct Target Download URL */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wide text-theme-secondary">
@@ -2114,7 +2352,7 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                   <Link2 className="w-3.5 h-3.5 text-theme-accent" />
                   <span>{L('Direct Download URL (Target Machine)', 'URL Download Diretto (Macchina Target)')}</span>
                 </span>
-                <span className="font-mono text-[10px] text-theme-muted">TTL 24h</span>
+                <span className="font-mono text-[10px] text-theme-muted">{L('Valid for', 'Valido per')} {Math.round(installerPackage.expires_in_seconds / 3600)} h</span>
               </div>
               <div className="flex items-center space-x-2">
                 <code className="flex-1 p-2 rounded bg-canvas border border-theme font-mono text-[11px] text-theme-primary break-all select-all">
@@ -2122,8 +2360,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 </code>
                 <button
                   type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(installerPackage.download_url);
+                  onClick={async () => {
+                    if (!(await copyText(installerPackage.download_url))) {
+                      showToast(L('Copy failed: select the text by hand.', 'Copia non riuscita: seleziona il testo a mano.'), 'warning');
+                      return;
+                    }
                     setCopiedPkgField('url');
                     setTimeout(() => setCopiedPkgField(null), 2000);
                     showToast(L('Download URL copied.', 'URL di download copiato.'), 'info');
@@ -2154,8 +2395,11 @@ export const SettingsAndOrgs: React.FC<SettingsAndOrgsProps> = ({
                 </pre>
                 <button
                   type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(installerPackage.silent_command);
+                  onClick={async () => {
+                    if (!(await copyText(installerPackage.silent_command))) {
+                      showToast(L('Copy failed: select the text by hand.', 'Copia non riuscita: seleziona il testo a mano.'), 'warning');
+                      return;
+                    }
                     setCopiedPkgField('cmd');
                     setTimeout(() => setCopiedPkgField(null), 2000);
                     showToast(L('Command copied to clipboard.', 'Comando copiato negli appunti.'), 'info');

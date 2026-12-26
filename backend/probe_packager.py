@@ -19,14 +19,23 @@ CFG_END = b":URIELSCAN_PROBE_CFG_END"
 
 
 def _fetch_server_leaf_cert_pem(server_url: str, timeout: float = 2.0) -> str:
-    """Best-effort retrieval of the UrielScan server TLS certificate in PEM format."""
+    """Certificate of a UrielScan server that public CAs do not vouch for (self-signed), in PEM format.
+
+    Empty when normal verification succeeds: pinning a public certificate would trust it beyond need and break the
+    probe at the next renewal.
+    """
     try:
         parsed = urllib.parse.urlparse(server_url or "")
         if parsed.scheme.lower() != "https" or not parsed.hostname:
             return ""
         host = parsed.hostname
         port = parsed.port or 443
-        # Skip loopback unit-test URLs when no real TLS listener is up
+        try:
+            with socket.create_connection((host, port), timeout=timeout) as sock:
+                with ssl.create_default_context().wrap_socket(sock, server_hostname=host):
+                    return ""
+        except ssl.SSLCertVerificationError:
+            pass
         ctx = ssl._create_unverified_context()
         with socket.create_connection((host, port), timeout=timeout) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as ssock:
@@ -50,13 +59,7 @@ def _build_slot_bytes(payload: dict) -> bytes:
     encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     pad_len = SLOT_SIZE - len(CFG_START) - len(encoded) - len(CFG_END)
     if pad_len < 0:
-        # Retry without bulky CA if unexpected oversized chain
-        compact = dict(payload)
-        compact["ca_pem"] = ""
-        encoded = json.dumps(compact, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-        pad_len = SLOT_SIZE - len(CFG_START) - len(encoded) - len(CFG_END)
-        if pad_len < 0:
-            raise ValueError("Probe configuration exceeds fixed 32KB MSI config slot.")
+        raise ValueError("Probe configuration exceeds the 32KB MSI slot: use a smaller CA bundle in URIELSCAN_PROBE_CA_FILE.")
     return CFG_START + encoded + (b" " * pad_len) + CFG_END
 
 
@@ -195,18 +198,27 @@ else
       exit 1
       ;;
   esac
-  PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20241016/cpython-3.12.7+20241016-${PY_ARCH}-install_only.tar.gz"
+  PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18+20261215-${PY_ARCH}-install_only.tar.gz"
+  case "$PY_ARCH" in
+    x86_64-*) PY_SHA256="f047c0214cc4e037b2189b0d48be9e499bb51d8342fe981d4584b2e1414f9740" ;;
+    *) PY_SHA256="afa942232391bfac4d2be350fc27cb5d9cff324ec3f1e6c512d7d3d9d59d8737" ;;
+  esac
+  PY_ARCHIVE="$(mktemp)"
+  trap 'rm -f "$PY_ARCHIVE"' EXIT
   mkdir -p "$PYTHON_DIR"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$PY_URL" -o /tmp/uriel_py.tar.gz
+    curl -fsSL "$PY_URL" -o "$PY_ARCHIVE"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO /tmp/uriel_py.tar.gz "$PY_URL"
+    wget -qO "$PY_ARCHIVE" "$PY_URL"
   else
     echo "[UrielScan Probe] Neither curl nor wget available to fetch portable Python runtime."
     exit 1
   fi
-  tar -xzf /tmp/uriel_py.tar.gz -C "$PYTHON_DIR" --strip-components=1
-  rm -f /tmp/uriel_py.tar.gz
+  if ! echo "$PY_SHA256  $PY_ARCHIVE" | sha256sum -c - >/dev/null 2>&1; then
+    echo "[UrielScan Probe] Checksum mismatch on the portable Python archive: installation aborted."
+    exit 1
+  fi
+  tar -xzf "$PY_ARCHIVE" -C "$PYTHON_DIR" --strip-components=1
   PYTHON_BIN="$PYTHON_DIR/bin/python3"
   echo "[UrielScan Probe] Portable Python installed at $PYTHON_BIN"
 fi
@@ -224,6 +236,12 @@ WorkingDirectory=$INSTALL_DIR
 ExecStart=$PYTHON_BIN $INSTALL_DIR/urielscan_probe.py --config $INSTALL_DIR/probe_config.json
 Restart=always
 RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectControlGroups=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
@@ -233,6 +251,7 @@ EOF
   systemctl restart "$SERVICE_NAME"
   echo "[UrielScan Probe] Service '${SERVICE_NAME}' started via systemd."
 else
+  if [ -f "$INSTALL_DIR/probe.pid" ]; then kill "$(cat "$INSTALL_DIR/probe.pid")" 2>/dev/null || true; fi
   nohup "$PYTHON_BIN" "$INSTALL_DIR/urielscan_probe.py" --config "$INSTALL_DIR/probe_config.json" > "$INSTALL_DIR/probe.log" 2>&1 &
   echo $! > "$INSTALL_DIR/probe.pid"
   echo "[UrielScan Probe] Background probe daemon started (PID $(cat "$INSTALL_DIR/probe.pid"))."

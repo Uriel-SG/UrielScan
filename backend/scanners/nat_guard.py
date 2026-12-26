@@ -123,12 +123,32 @@ def resolve_target_ips(target: str) -> List[str]:
     return ips
 
 
+def _maybe_public(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str.split("%", 1)[0])
+    lan = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+    return not (ip.is_loopback or ip.is_link_local or any(ip.version == n.version and ip in n for n in map(ipaddress.ip_network, lan)))
+
+
+def _is_local_address(ip_str: str) -> bool:
+    try:
+        with socket.socket(socket.AF_INET6 if ":" in ip_str else socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((ip_str, 0))
+        return True
+    except OSError:
+        return False
+
+
 def check_targets_nat_loopback(
     targets: List[str],
     egress_ip: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Check whether any scan targets resolve to the scanner's own public WAN egress IP."""
-    detected_egress = egress_ip if egress_ip is not None else get_egress_public_ip()
+    resolved_map = {t: resolve_target_ips(t) for t in dict.fromkeys((x or "").strip() for x in targets) if t}
+    detected_egress = egress_ip
+    if detected_egress is None and any(_maybe_public(ip) for ips in resolved_map.values() for ip in ips):
+        detected_egress = get_egress_public_ip()  # third parties are asked only if the answer can matter
+    if detected_egress and _is_local_address(detected_egress):
+        detected_egress = None  # a server with its own public address (VPS): no router in between, no hairpin
     loopback_targets: List[str] = []
     details: List[Dict[str, Any]] = []
 
@@ -136,7 +156,7 @@ def check_targets_nat_loopback(
         t_clean = (target or "").strip()
         if not t_clean:
             continue
-        resolved = resolve_target_ips(t_clean)
+        resolved = resolved_map[t_clean]
         is_self = bool(detected_egress and detected_egress in resolved)
         if is_self and t_clean not in loopback_targets:
             loopback_targets.append(t_clean)
@@ -173,7 +193,7 @@ def query_external_wan_internetdb(public_ip: str, timeout: float = 4.0) -> Dict[
     req = urllib.request.Request(url, headers={"User-Agent": "UrielScan-NATGuard/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+            data = json.loads(resp.read(1024 * 1024).decode("utf-8", errors="ignore") or "{}")
         return {
             "ok": True,
             "ip": data.get("ip", public_ip),
@@ -186,9 +206,10 @@ def query_external_wan_internetdb(public_ip: str, timeout: float = 4.0) -> Dict[
         }
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            # 404 from InternetDB means no open external WAN ports were observed for this IP
+            # 404 = "no information", not "no open ports": it must not be used to drop anything
             return {
                 "ok": True,
+                "known": False,
                 "ip": public_ip,
                 "ports": [],
                 "vulns": [],
@@ -242,7 +263,7 @@ def filter_loopback_artifacts(
             for rip in item.get("resolved_ips") or []:
                 loopback_hosts.add(rip)
 
-    wan_verified = bool(wan_info.get("ok"))
+    wan_verified = bool(wan_info.get("ok")) and bool(wan_info.get("known", True))
     confirmed_wan_ports: Set[int] = set(wan_info.get("ports") or [])
 
     def _is_port_hairpin_fp(port_val: Any) -> bool:
@@ -252,9 +273,9 @@ def filter_loopback_artifacts(
             p_int = int(port_val)
         except (TypeError, ValueError):
             return False
-        if wan_verified:
-            return p_int not in confirmed_wan_ports
-        return p_int in LAN_HAIRPIN_ONLY_PORTS
+        # Only with an outside view, and only ports routers use for themselves. Shodan does not probe every port,
+        # so its silence about anything else proves nothing.
+        return wan_verified and p_int in LAN_HAIRPIN_ONLY_PORTS and p_int not in confirmed_wan_ports
 
     suppressed_ports_count = 0
     filtered_hosts: List[Dict[str, Any]] = []
@@ -277,6 +298,7 @@ def filter_loopback_artifacts(
             filtered_hosts.append(host_entry)
 
     suppressed_findings_count = 0
+    withheld: List[str] = []
     filtered_findings: List[Dict[str, Any]] = []
     for f in all_findings:
         f_host = str(f.get("host") or "").strip()
@@ -284,6 +306,7 @@ def filter_loopback_artifacts(
         is_lb_host = f_host in loopback_hosts or f_host_extracted in loopback_hosts
         if is_lb_host and _is_port_hairpin_fp(f.get("port")):
             suppressed_findings_count += 1
+            withheld.append(f"[{str(f.get('severity') or 'info').upper()}] {f_host}:{f.get('port')} {f.get('title') or ''}"[:200])
             continue
         filtered_findings.append(f)
 
@@ -308,13 +331,13 @@ def filter_loopback_artifacts(
         )
     else:
         desc = (
-            f"Il target corrisponde all'IP pubblico di uscita locale ({egress_ip}) causando NAT Loopback/Hairpinning sul router LAN. "
-            f"Verifica esterna InternetDB non disponibile ({wan_info.get('error')}); filtrate le porte tipiche di gestione router LAN "
-            f"({suppressed_findings_count} finding e {suppressed_ports_count} porte soppressi)."
+            f"Il target corrisponde all'IP pubblico di uscita locale ({egress_ip}): la scansione dalla LAN può mostrare servizi "
+            f"del router non visibili da Internet (NAT Hairpinning). Nessun dato esterno disponibile per confermarlo "
+            f"({wan_info.get('error') or 'IP non presente in InternetDB'}): nessun finding è stato rimosso."
             if it else
-            f"Target resolves to this scanner's own public egress IP ({egress_ip}), causing LAN NAT Loopback/Hairpinning. "
-            f"External InternetDB verification unavailable ({wan_info.get('error')}); filtered typical router LAN management ports "
-            f"({suppressed_findings_count} findings and {suppressed_ports_count} ports suppressed)."
+            f"Target resolves to this scanner's own public egress IP ({egress_ip}): scanning from the LAN may show router services "
+            f"that are not visible from the Internet (NAT Hairpinning). No external data is available to confirm it "
+            f"({wan_info.get('error') or 'IP not in InternetDB'}): no finding was removed."
         )
         remediation = (
             "Utilizzare una Remote Probe posizionata all'esterno della rete per evitare il NAT Hairpinning del router."
@@ -322,20 +345,25 @@ def filter_loopback_artifacts(
             "Use an externally hosted Remote Probe outside this LAN to bypass router NAT Hairpinning."
         )
 
+    withheld_note = "\nWithheld (reachable from the LAN, not seen from outside):\n- " + "\n- ".join(withheld[:100]) if withheld else ""
     vulns_note = f"\nExternal CVEs (InternetDB): {', '.join(wan_info.get('vulns') or [])}" if wan_info.get("vulns") else ""
     filtered_findings.append({
         "host": egress_ip,
         "port": None,
         "protocol": "tcp",
         "service": "nat-loopback-guard",
-        "title": "NAT Loopback / Hairpinning Guard Attivato — Falsi Positivi Filtrati" if it else "NAT Loopback / Hairpinning Guard Active — False Positives Filtered",
+        "title": (
+            "NAT Loopback / Hairpinning Guard Attivato" + (" — Finding Non Visibili dall'Esterno Esclusi" if withheld else "")
+            if it else
+            "NAT Loopback / Hairpinning Guard Active" + (" — Findings Not Visible From Outside Withheld" if withheld else "")
+        ),
         "severity": "info",
         "cvss": 0.0,
         "cve_ids": ", ".join(wan_info.get("vulns") or []),
         "cwe_id": "CWE-16",
         "source_engine": "nat_guard",
         "description": desc,
-        "evidence": f"Egress WAN IP: {egress_ip}\nInternetDB Verified: {wan_verified}\nConfirmed External Ports: {sorted(confirmed_wan_ports)}{vulns_note}\nSuppressed Hairpin Ports: {suppressed_ports_count}\nSuppressed Hairpin Findings: {suppressed_findings_count}",
+        "evidence": f"Egress WAN IP: {egress_ip}\nInternetDB Verified: {wan_verified}\nConfirmed External Ports: {sorted(confirmed_wan_ports)}{vulns_note}\nSuppressed Hairpin Ports: {suppressed_ports_count}\nSuppressed Hairpin Findings: {suppressed_findings_count}{withheld_note}",
         "remediation": remediation,
         "mitre_tactic": "Discovery",
         "mitre_technique": "T1046 - Network Service Discovery",

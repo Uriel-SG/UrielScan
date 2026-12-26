@@ -16,8 +16,9 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import { InternalADCatalog, NetworkInterfaceItem, ResponderSessionStatus, Scan } from '../types';
-import { api } from '../services/api';
+import { api, RESPONDER_CHANGED_EVENT } from '../services/api';
 import { useI18n } from '../i18n/LanguageContext';
+import { usePermissions } from '../utils/permissions';
 import { useToast } from './UIFeedback';
 
 export interface InternalADConfig {
@@ -78,6 +79,8 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
 }) => {
   const { L } = useI18n();
   const { showToast } = useToast();
+  const { isAdmin } = usePermissions();
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const [catalog, setCatalog] = useState<InternalADCatalog | null>(null);
   const [installingTool, setInstallingTool] = useState<string | null>(null);
@@ -86,7 +89,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
 
   // Decoupled Standalone Responder (#1 panel inside Internal & AD)
   const [interfaces, setInterfaces] = useState<NetworkInterfaceItem[]>([
-    { name: 'all', ip: '0.0.0.0', label: 'All Interfaces (0.0.0.0)' },
+    { name: 'all', ip: '0.0.0.0', label: L('All Interfaces (0.0.0.0)', 'Tutte le Interfacce (0.0.0.0)') },
   ]);
   const [selectedIfaceIp, setSelectedIfaceIp] = useState<string>('0.0.0.0');
   const [responderMode, setResponderMode] = useState<'passive' | 'active'>('passive');
@@ -112,42 +115,36 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
     basic_auth: false,
     dhcp: false,
   });
-  const consoleEndRef = useRef<HTMLDivElement | null>(null);
+  const consoleRef = useRef<HTMLDivElement | null>(null);
 
   const loadCatalogAndStatus = async () => {
-    try {
-      const [cat, ifaces, respSt] = await Promise.all([
-        api.getInternalCatalog(),
-        api.getInternalInterfaces().catch(() => []),
-        api.getResponderStatus().catch(() => null),
-      ]);
-      setCatalog(cat);
-      if (ifaces.length > 0) setInterfaces(ifaces);
-      if (respSt) setResponderStatus(respSt);
-    } catch {
-      // ignore transient init error
-    }
+    const [cat, ifaces, respSt] = await Promise.allSettled([
+      api.getInternalCatalog(),
+      api.getInternalInterfaces(),
+      api.getResponderStatus(),
+    ]);
+    if (cat.status === 'fulfilled') setCatalog(cat.value);
+    if (ifaces.status === 'fulfilled' && ifaces.value.length > 0) setInterfaces(ifaces.value);
+    if (respSt.status === 'fulfilled') setResponderStatus(respSt.value);
+    const failed = [cat, ifaces, respSt].find((x): x is PromiseRejectedResult => x.status === 'rejected');
+    setLoadError(failed ? failed.reason?.message || String(failed.reason) : null);
   };
 
   useEffect(() => {
     loadCatalogAndStatus();
   }, []);
 
+  // Also follows a stop made from the navbar badge
   useEffect(() => {
+    const refresh = () => api.getResponderStatus().then(setResponderStatus).catch(() => {});
     if (!responderStatus?.running) return;
-    const tmr = window.setInterval(async () => {
-      try {
-        const st = await api.getResponderStatus();
-        setResponderStatus(st);
-      } catch {
-        // ignore poll glitch
-      }
-    }, 1500);
+    const tmr = window.setInterval(refresh, 1500);
     return () => window.clearInterval(tmr);
   }, [responderStatus?.running]);
 
+  // Scroll only the console: scrollIntoView would drag the whole page along
   useEffect(() => {
-    consoleEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (consoleRef.current) consoleRef.current.scrollTop = consoleRef.current.scrollHeight;
   }, [responderStatus?.logs?.length]);
 
   const patch = (partial: Partial<InternalADConfig>) => {
@@ -164,10 +161,10 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
     setInstallingTool(tool);
     try {
       const res = await api.installInternalTool(tool);
-      showToast(res.message || `${tool} configurato.`, res.success ? 'success' : 'error');
+      showToast(res.message || (res.success ? L(`${tool} installed.`, `${tool} installato.`) : L(`${tool} was not installed.`, `${tool} non è stato installato.`)), res.success ? 'success' : 'error');
       await loadCatalogAndStatus();
     } catch (err: any) {
-      showToast(err?.message || `Errore installazione ${tool}`, 'error');
+      showToast(err.message, 'error');
     } finally {
       setInstallingTool(null);
     }
@@ -179,9 +176,10 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
       try {
         const st = await api.stopResponder();
         setResponderStatus(st);
+        window.dispatchEvent(new Event(RESPONDER_CHANGED_EVENT));
         showToast(L('Responder listener stopped.', 'Listener Responder arrestato.'), 'info');
       } catch (err: any) {
-        showToast(err?.message || 'Errore stop Responder', 'error');
+        showToast(err.message, 'error');
       } finally {
         setResponderBusy(false);
       }
@@ -215,16 +213,22 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
         options: responderOptions,
       });
       setResponderStatus(st);
+      window.dispatchEvent(new Event(RESPONDER_CHANGED_EVENT));
+      if (!st.running) throw new Error(st.error || L('Responder did not start.', 'Responder non si è avviato.'));
       showToast(L('Responder listener started.', 'Listener Responder avviato.'), 'success');
     } catch (err: any) {
-      showToast(err?.message || 'Errore avvio Responder', 'error');
+      showToast(err.message, 'error');
     } finally {
       setResponderBusy(false);
     }
   };
 
   const handleUploadArchive = async (file: File | null) => {
-    if (!file || !orgId) return;
+    if (!file) return;
+    if (!orgId) {
+      showToast(L('Select an organization first.', 'Seleziona prima una organizzazione.'), 'error');
+      return;
+    }
     setUploading(true);
     try {
       const fd = new FormData();
@@ -233,10 +237,10 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
       fd.append('kind', uploadKind);
       fd.append('file', file);
       const scan = await api.uploadIdentityArchive(fd);
-      showToast(L('Identity archive analyzed cleanly.', 'Archivio BloodHound/AzureHound analizzato con successo.'), 'success');
+      showToast(L('Identity archive analyzed.', 'Archivio BloodHound/AzureHound analizzato.'), 'success');
       onScanCreated(scan);
     } catch (err: any) {
-      showToast(err?.message || 'Errore analisi file', 'error');
+      showToast(err.message, 'error');
     } finally {
       setUploading(false);
     }
@@ -273,6 +277,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
           {toolBadges.map((tb) => {
             const info = catalog?.tools?.[tb.key];
             const ok = Boolean(info?.installed);
+            const unknown = !catalog;
             return (
               <div
                 key={tb.key}
@@ -284,7 +289,8 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
               >
                 {ok ? <CheckCircle2 className="w-3 h-3" /> : <AlertTriangle className="w-3 h-3 text-amber-400" />}
                 <span>{tb.label}</span>
-                {!ok && tb.installable && (
+                {unknown && <span>?</span>}
+                {!ok && !unknown && tb.installable && isAdmin && (
                   <button
                     type="button"
                     disabled={installingTool === tb.key}
@@ -304,6 +310,8 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
           })}
         </div>
       </div>
+
+      {loadError && <p role="alert" className="text-xs text-red-400">{loadError}</p>}
 
       {/* 1. Decoupled Standalone Responder Card (Full Width Top) */}
       <div className="p-3.5 rounded border border-theme bg-panel space-y-3">
@@ -340,18 +348,19 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
               }`}
             >
               {responderStatus?.running
-                ? `${L('RUNNING', 'ATTIVO')} (${responderStatus.mode.toUpperCase()}) • ${responderStatus.elapsed_sec}s`
-                : 'IDLE'}
+                ? `${L('RUNNING', 'IN FUNZIONE')} (${responderStatus.mode === 'active' ? L('ACTIVE', 'ATTIVO') : L('PASSIVE', 'PASSIVO')}) • ${responderStatus.elapsed_sec}s`
+                : L('IDLE', 'FERMO')}
             </span>
           </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
           <div className="md:col-span-5">
-            <label className="text-[10px] font-mono uppercase text-theme-muted block mb-1">
+            <label htmlFor="responder-iface" className="text-[10px] font-mono uppercase text-theme-muted block mb-1">
               {L('Network Interface', 'Scheda di Rete')}
             </label>
             <select
+              id="responder-iface"
               value={selectedIfaceIp}
               disabled={Boolean(responderStatus?.running)}
               onChange={(e) => setSelectedIfaceIp(e.target.value)}
@@ -366,10 +375,11 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
           </div>
 
           <div className="md:col-span-4">
-            <label className="text-[10px] font-mono uppercase text-theme-muted block mb-1">
+            <label htmlFor="responder-mode" className="text-[10px] font-mono uppercase text-theme-muted block mb-1">
               {L('Listener Mode', 'Modalità Ascolto')}
             </label>
             <select
+              id="responder-mode"
               value={responderMode}
               disabled={Boolean(responderStatus?.running)}
               onChange={(e) => {
@@ -440,6 +450,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
           <button
             type="button"
             onClick={() => setShowResponderConfig((prev) => !prev)}
+            aria-expanded={showResponderConfig}
             className="w-full flex items-center justify-between px-2.5 py-1.5 rounded bg-subtle border border-theme text-[11px] font-mono text-theme-primary hover:border-theme-accent transition"
           >
             <span className="flex items-center space-x-2">
@@ -453,7 +464,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
           </button>
 
           {showResponderConfig && (
-            <div className={`mt-2 p-3 rounded bg-subtle border border-theme space-y-3 ${responderStatus?.running ? 'opacity-60 pointer-events-none' : ''}`}>
+            <fieldset disabled={Boolean(responderStatus?.running)} className="mt-2 p-3 rounded bg-subtle border border-theme space-y-3 disabled:opacity-60">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[10px] font-mono uppercase text-theme-muted">
                   {L('Quick Presets:', 'Preset Rapidi:')}
@@ -508,6 +519,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
                       <button
                         key={item.key}
                         type="button"
+                        aria-pressed={active}
                         onClick={() =>
                           setResponderProtocols((prev) => ({ ...prev, [item.key]: !prev[item.key] }))
                         }
@@ -552,14 +564,14 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
                   ))}
                 </div>
               </div>
-            </div>
+            </fieldset>
           )}
         </div>
 
         {(responderStatus?.running || (responderStatus?.logs?.length ?? 0) > 0) && (
-          <div className="rounded bg-slate-950/90 border border-theme p-3 font-mono text-[11px] max-h-52 overflow-y-auto space-y-1">
+          <div ref={consoleRef} tabIndex={0} className="rounded bg-canvas border border-theme p-3 font-mono text-[11px] max-h-52 overflow-y-auto space-y-1">
             <div className="text-[10px] text-theme-muted border-b border-theme-subtle pb-1 mb-1 flex items-center justify-between">
-              <span>RESPONDER LIVE CONSOLE — {responderStatus?.interface || 'all'} ({responderStatus?.bind_ip || '0.0.0.0'})</span>
+              <span>{L('RESPONDER LIVE CONSOLE', 'CONSOLE LIVE RESPONDER')} — {responderStatus?.interface || 'all'} ({responderStatus?.bind_ip || '0.0.0.0'})</span>
               <span>{(responderStatus?.protocols_seen || []).join(', ') || 'LLMNR / NBT-NS / mDNS'}</span>
             </div>
             {(responderStatus?.logs || []).map((entry, idx) => (
@@ -573,10 +585,9 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
                       : 'text-emerald-300'
                 }
               >
-                <span className="text-slate-500">[{entry.time}]</span> {entry.msg}
+                <span className="text-theme-muted">[{entry.time}]</span> {entry.msg}
               </div>
             ))}
-            <div ref={consoleEndRef} />
           </div>
         )}
       </div>
@@ -584,11 +595,13 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
       {/* AD Domain & Audit Credentials (uses Scan Target(s) & Organization from Step 1) */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
-          <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+          <label htmlFor="ad-domain" className="text-[11px] font-semibold text-theme-secondary block mb-1">
             {L('AD Domain (optional)', 'Dominio AD (opzionale)')}
           </label>
           <input
             type="text"
+            id="ad-domain"
+            autoComplete="off"
             value={value.domain}
             onChange={(e) => patch({ domain: e.target.value })}
             placeholder="corp.local"
@@ -596,11 +609,13 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
           />
         </div>
         <div>
-          <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+          <label htmlFor="ad-user" className="text-[11px] font-semibold text-theme-secondary block mb-1">
             {L('Audit AD Username (optional)', 'Utente AD Audit (opzionale)')}
           </label>
           <input
             type="text"
+            id="ad-user"
+            autoComplete="off"
             value={value.username}
             onChange={(e) => patch({ username: e.target.value })}
             placeholder="audit.svc"
@@ -608,11 +623,13 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
           />
         </div>
         <div>
-          <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+          <label htmlFor="ad-pass" className="text-[11px] font-semibold text-theme-secondary block mb-1">
             {L('Audit AD Password (ephemeral)', 'Password AD Audit (temporanea)')}
           </label>
           <input
             type="password"
+            id="ad-pass"
+            autoComplete="new-password"
             value={value.password}
             onChange={(e) => patch({ password: e.target.value })}
             placeholder="********"
@@ -654,6 +671,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
                   <button
                     key={p}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => toggleListItem('netexec_protocols', p)}
                     className={`px-2 py-0.5 rounded border text-[11px] font-mono uppercase ${
                       active ? 'bg-theme-accent border-theme-accent font-bold' : 'bg-panel border-theme text-theme-secondary'
@@ -671,6 +689,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
                   <button
                     key={chk}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => toggleListItem('netexec_checks', chk)}
                     className={`px-2 py-0.5 rounded border text-[11px] ${
                       active ? 'row-selected-theme border-theme-accent text-theme-accent font-semibold' : 'bg-panel border-theme text-theme-secondary'
@@ -737,6 +756,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
               value={value.azure_tenant_id}
               onChange={(e) => patch({ azure_tenant_id: e.target.value })}
               placeholder="Entra Tenant ID"
+              aria-label="Entra Tenant ID"
               className="input-industrial px-2 py-1 text-xs font-mono"
             />
             <input
@@ -744,6 +764,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
               value={value.azure_client_id}
               onChange={(e) => patch({ azure_client_id: e.target.value })}
               placeholder="App Client ID"
+              aria-label="App Client ID"
               className="input-industrial px-2 py-1 text-xs font-mono"
             />
             <input
@@ -751,6 +772,8 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
               value={value.azure_client_secret}
               onChange={(e) => patch({ azure_client_secret: e.target.value })}
               placeholder="Client Secret"
+              aria-label="Client Secret"
+              autoComplete="new-password"
               className="input-industrial px-2 py-1 text-xs font-mono"
             />
           </div>
@@ -769,6 +792,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
           <div className="flex items-center space-x-2">
             <select
               value={uploadKind}
+              aria-label={L('Archive type', 'Tipo di archivio')}
               onChange={(e) => setUploadKind(e.target.value as any)}
               className="input-industrial px-2 py-1 text-[11px] font-mono"
             >
@@ -776,7 +800,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
               <option value="bloodhound">BloodHound AD</option>
               <option value="azurehound">AzureHound Entra ID</option>
             </select>
-            <label className="btn-secondary px-2.5 py-1 text-[11px] font-semibold cursor-pointer inline-flex items-center space-x-1">
+            <label className="btn-secondary focus-within:border-theme-accent px-2.5 py-1 text-[11px] font-semibold cursor-pointer inline-flex items-center space-x-1">
               {uploading ? <RefreshCw className="w-3 h-3 animate-spin" /> : <UploadCloud className="w-3 h-3" />}
               <span>{uploading ? L('Analyzing...', 'Analisi...') : L('Upload Export', 'Carica Export')}</span>
               <input
@@ -788,7 +812,7 @@ export const InternalADPanel: React.FC<InternalADPanelProps> = ({
                   handleUploadArchive(f);
                   e.target.value = '';
                 }}
-                className="hidden"
+                className="sr-only"
               />
             </label>
           </div>

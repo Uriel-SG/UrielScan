@@ -22,40 +22,124 @@ import {
   InternalADCatalog,
   NetworkInterfaceItem,
   ResponderSessionStatus,
+  ManagedUser,
+  AuditLogEntry,
+  ScanDiff,
+  ScannerProfileUpdate,
+  UserRole,
 } from '../types';
+import { tr } from '../i18n/lang';
 
 const API_BASE = '/api';
 
-const DEFAULT_SCANNER_PROFILE: ScannerProfile = {
-  company_name: 'UrielScan Purple Team MSSP',
-  contact_email: 'secops@urielscan.io',
-  website: 'https://urielscan.io',
-  report_footer: 'Documento Riservato - Generato dalla piattaforma UrielScan Purple Team Assessment.',
-  logo_url: '',
-  ai_provider: 'gemini',
-  ai_api_key: '',
-  ai_model: 'gemini-2.5-flash',
-  ai_base_url: ''
-};
+const TOKEN_KEY = 'uriel_token';
 
-function getAuthHeaders(includeContentType = true): Record<string, string> {
+/** Fired when the backend ends the session (401) or demands a new password (403). */
+export const AUTH_EXPIRED_EVENT = 'uriel:auth-expired';
+export const PASSWORD_CHANGE_EVENT = 'uriel:password-change-required';
+
+/** Fired by views that start or stop Responder, so the navbar badge updates at once. */
+export const RESPONDER_CHANGED_EVENT = 'uriel:responder-changed';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+// On these endpoints a 401 means "wrong secret", not "session ended".
+const WRONG_SECRET_PATHS = ['/auth/login', '/auth/verify-2fa', '/auth/change-password', '/auth/2fa/disable'];
+
+function errorDetail(body: any): string {
+  const detail = body?.detail;
+  if (typeof detail === 'string') return detail;
+  // FastAPI validation errors: [{loc, msg, type}]
+  if (Array.isArray(detail)) {
+    return detail
+      .map((d) => {
+        const field = Array.isArray(d?.loc) ? d.loc.filter((x: unknown) => x !== 'body').join('.') : '';
+        return field ? `${field}: ${d?.msg || ''}` : d?.msg || '';
+      })
+      .filter(Boolean)
+      .join('; ');
+  }
+  return '';
+}
+
+/** Single entry point for every call: adds the token and turns any failure into an ApiError. */
+async function request(
+  path: string,
+  fallbackMessage: string,
+  init: { method?: string; json?: unknown; form?: FormData; signal?: AbortSignal } = {}
+): Promise<Response> {
   const headers: Record<string, string> = {};
-  if (includeContentType) {
-    headers['Content-Type'] = 'application/json';
+  const token = localStorage.getItem(TOKEN_KEY);
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  if (init.json !== undefined) headers['Content-Type'] = 'application/json';
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method: init.method || 'GET',
+      headers,
+      body: init.form ?? (init.json !== undefined ? JSON.stringify(init.json) : undefined),
+      signal: init.signal,
+    });
+  } catch (e: any) {
+    if (e?.name === 'AbortError') throw e;
+    throw new ApiError(tr('Server not reachable. Check the connection and try again.', 'Server non raggiungibile. Controlla la connessione e riprova.'), 0);
   }
-  const token = localStorage.getItem('uriel_token');
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
+  if (res.ok) return res;
+
+  const detail = errorDetail(await res.json().catch(() => null));
+  if (res.status === 401 && !WRONG_SECRET_PATHS.includes(path)) {
+    // Ignore late replies that belong to a token already replaced or removed.
+    if (token && localStorage.getItem(TOKEN_KEY) === token) {
+      localStorage.removeItem(TOKEN_KEY);
+      window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+    }
+    throw new ApiError(tr('Session expired. Please sign in again.', 'Sessione scaduta. Accedi di nuovo.'), 401);
   }
-  return headers;
+  if (res.status === 403 && detail === 'password_change_required') {
+    window.dispatchEvent(new Event(PASSWORD_CHANGE_EVENT));
+    throw new ApiError(tr('You must change your password first.', 'Devi prima cambiare la password.'), 403);
+  }
+  if (!detail && res.status === 413) {
+    throw new ApiError(tr('The file or request is too large.', 'File o richiesta troppo grande.'), 413);
+  }
+  throw new ApiError(detail || fallbackMessage, res.status);
+}
+
+async function requestJson<T = any>(...args: Parameters<typeof request>): Promise<T> {
+  return (await request(...args)).json();
+}
+
+function storeToken(token?: string): void {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+}
+
+function normalizeUser(raw: any): AuthUser {
+  const totp = Boolean(raw?.totp_enabled ?? raw?.two_factor_enabled);
+  const role: UserRole = raw?.role === 'admin' || raw?.role === 'analyst' ? raw.role : 'viewer';
+  return {
+    id: raw?.id || 0,
+    username: raw?.username || '',
+    role,
+    must_change_password: Boolean(raw?.must_change_password),
+    two_factor_enabled: totp,
+    totp_enabled: totp,
+  };
 }
 
 function normalizeOrg(raw: any): Organization {
   return {
     id: String(raw.id),
-    name: raw.name || 'Organizzazione Senza Nome',
+    name: raw.name || tr('Unnamed organization', 'Organizzazione senza nome'),
     contact_email: raw.contact_email || '',
-    industry: raw.industry || 'Tecnologia & Servizi',
+    industry: raw.industry || '',
     logo_url: raw.logo_url || raw.logo_data || '',
     notes: raw.notes || raw.description || '',
     target_scope: raw.target_scope || '',
@@ -68,18 +152,29 @@ function normalizeOrg(raw: any): Organization {
 function normalizeProfile(raw: any): ScannerProfile {
   const s = raw.settings || raw;
   return {
-    company_name: s.company_name || s.scanner_company_name || DEFAULT_SCANNER_PROFILE.company_name,
-    contact_email: s.contact_email || s.scanner_company_email || DEFAULT_SCANNER_PROFILE.contact_email,
-    website: s.website || s.scanner_company_website || DEFAULT_SCANNER_PROFILE.website,
-    report_footer: s.report_footer || DEFAULT_SCANNER_PROFILE.report_footer,
+    company_name: s.company_name || s.scanner_company_name || '',
+    contact_email: s.contact_email || s.scanner_company_email || '',
+    website: s.website || s.scanner_company_website || '',
+    report_footer: s.report_footer || '',
     logo_url: s.logo_url || s.scanner_company_logo || '',
     ai_provider: (s.ai_provider || 'gemini') as ScannerProfile['ai_provider'],
-    ai_api_key: s.ai_api_key || '',
+    ai_api_key: '',
     ai_api_key_configured: Boolean(s.ai_api_key_configured),
     ai_api_key_masked: s.ai_api_key_masked || '',
-    ai_model: s.ai_model || 'gemini-2.5-flash',
+    ai_model: s.ai_model || '',
     ai_base_url: s.ai_base_url || '',
+    notify_webhook_configured: Boolean(s.notify_webhook_configured),
+    notify_min_severity: s.notify_min_severity || 'high',
   };
+}
+
+function parseMaybeJson<T>(value: unknown, fallback: T): T {
+  if (typeof value !== 'string' || !value.trim()) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 function normalizeSeverity(sev: string): Finding['severity'] {
@@ -92,17 +187,18 @@ function normalizeSeverity(sev: string): Finding['severity'] {
 }
 
 function normalizeScan(raw: any): Scan {
-  const sum = raw.findings_count || raw.summary || {};
+  const summary = raw.summary && typeof raw.summary === 'object' ? raw.summary : {};
+  const sum = { ...summary, ...(raw.findings_count || {}) };
   const cfg = raw.config || {};
   const ai = raw.ai_analysis && Object.keys(raw.ai_analysis).length > 0 ? {
-    executive_summary: raw.ai_analysis.executive_summary || 'Analisi Purple Team disponibile.',
+    executive_summary: raw.ai_analysis.executive_summary || tr('Purple Team analysis available.', 'Analisi Purple Team disponibile.'),
     red_team_paths: raw.ai_analysis.red_team_paths || (raw.ai_analysis.attack_paths || []).map((ap: any) =>
-      typeof ap === 'string' ? ap : `${ap.title || 'Fase'}: ${ap.details || ''}`
+      typeof ap === 'string' ? ap : `${ap.title || tr('Phase', 'Fase')}: ${ap.details || ''}`
     ),
     blue_team_priorities: raw.ai_analysis.blue_team_priorities || (raw.ai_analysis.remediation_plan || []).map((rp: any) =>
       typeof rp === 'string' ? rp : `[${rp.priority || 'P1'}] ${rp.action || ''}`
     ),
-    risk_score_reduction: raw.ai_analysis.risk_score_reduction || `Indice di rischio: ${sum.risk_score ?? 50}/100 (${sum.risk_label || 'MEDIO'})`,
+    risk_score_reduction: raw.ai_analysis.risk_score_reduction || (typeof sum.risk_score === 'number' ? `${tr('Risk index', 'Indice di rischio')}: ${sum.risk_score}/100${sum.risk_label ? ` (${sum.risk_label})` : ''}` : ''),
   } : undefined;
 
   return {
@@ -110,11 +206,11 @@ function normalizeScan(raw: any): Scan {
     org_id: String(raw.org_id),
     agent_id: raw.agent_id ? String(raw.agent_id) : null,
     agent_name: raw.agent_name || null,
-    name: raw.name || 'Scansione di Sicurezza',
+    name: raw.name || tr('Security scan', 'Scansione di sicurezza'),
     targets: raw.targets || '',
     scan_type: raw.scan_type || raw.scan_profile || 'Full Purple Assessment',
-    engines: Array.isArray(raw.engines) ? raw.engines : (raw.engines_json ? JSON.parse(raw.engines_json) : ['native']),
-    nmap_args: raw.nmap_args || cfg.nmap_flags || '-sV -T4',
+    engines: Array.isArray(raw.engines) ? raw.engines : parseMaybeJson<string[]>(raw.engines_json, []),
+    nmap_args: raw.nmap_args || cfg.nmap_flags || '',
     nse_scripts: raw.nse_scripts || cfg.nse_scripts || [],
     nuclei_tags: raw.nuclei_tags || cfg.nuclei_tags || [],
     nuclei_severity: raw.nuclei_severity || cfg.nuclei_severities || [],
@@ -130,7 +226,15 @@ function normalizeScan(raw: any): Scan {
     internal_ad: sum.internal_ad || undefined,
     status: (raw.status || 'pending') as Scan['status'],
     progress: typeof raw.progress === 'number' ? raw.progress : 0,
-    started_at: raw.started_at || new Date().toISOString(),
+    current_task: raw.current_task || '',
+    engine_status: sum.engine_status && typeof sum.engine_status === 'object' ? sum.engine_status : undefined,
+    module_problems: Object.fromEntries(
+      Object.entries((sum.module_status || {}) as Record<string, any>).filter(([, o]) => o?.status && o.status !== 'ok')
+    ),
+    incomplete: Boolean(sum.incomplete),
+    risk_score: typeof sum.risk_score === 'number' ? sum.risk_score : undefined,
+    risk_label: sum.risk_label || undefined,
+    started_at: raw.started_at || '',
     completed_at: raw.completed_at || undefined,
     findings_count: {
       critical: sum.critical ?? 0,
@@ -139,15 +243,9 @@ function normalizeScan(raw: any): Scan {
       low: sum.low ?? 0,
       info: sum.info ?? 0,
     },
-    hosts_count: raw.hosts_count ?? (Array.isArray(raw.hosts) ? raw.hosts.length : (sum.total_hosts ?? 0)),
-    hosts: Array.isArray(raw.hosts) ? raw.hosts.map((h: any) => ({
-      ip: h.ip || '0.0.0.0',
-      hostname: h.hostname || h.ip || '',
-      os: h.os || 'Network Host',
-      ports: Array.isArray(h.ports) ? h.ports : [],
-      vulns_count: h.vulns_count || { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
-    })) : [],
-    logs: (Array.isArray(raw.logs) ? raw.logs : (raw.logs_json ? JSON.parse(raw.logs_json) : [])).map((l: any) =>
+    hosts_count: raw.hosts_count ?? ((Array.isArray(raw.hosts) && raw.hosts.length) || sum.total_hosts || 0),
+    hosts: Array.isArray(raw.hosts) ? raw.hosts.map(normalizeHost) : [],
+    logs: (Array.isArray(raw.logs) ? raw.logs : parseMaybeJson<any[]>(raw.logs_json, [])).map((l: any) =>
       typeof l === 'string' ? l : `[${l.time || ''}] [${l.level || 'INFO'}] ${l.msg || ''}`
     ),
     ai_analysis: ai,
@@ -174,8 +272,8 @@ function normalizeFinding(raw: any): Finding {
     } catch {
       insight = {
         red_team_scenario: insight,
-        blue_team_fix: raw.remediation || 'Applicare le contromisure raccomandate.',
-        mitre_attack_id: raw.mitre_technique || 'T1190',
+        blue_team_fix: raw.remediation || '',
+        mitre_attack_id: raw.mitre_technique || undefined,
       };
     }
   }
@@ -184,7 +282,7 @@ function normalizeFinding(raw: any): Finding {
     id: String(raw.id),
     scan_id: String(raw.scan_id),
     org_id: String(raw.org_id),
-    host: raw.host || '127.0.0.1',
+    host: raw.host || '',
     port: raw.port ?? undefined,
     protocol: raw.protocol || 'tcp',
     service: raw.service || 'tcp',
@@ -193,7 +291,7 @@ function normalizeFinding(raw: any): Finding {
     cvss: typeof raw.cvss === 'number' ? raw.cvss : 0,
     cve_ids: cveList,
     cwe_id: raw.cwe_id || undefined,
-    source_engine: (raw.source_engine || 'native_net') as Finding['source_engine'],
+    source_engine: (raw.source_engine || '') as Finding['source_engine'],
     description: raw.description || '',
     evidence: raw.evidence || undefined,
     remediation: raw.remediation || undefined,
@@ -201,7 +299,8 @@ function normalizeFinding(raw: any): Finding {
     mitre_technique: raw.mitre_technique || undefined,
     status: (raw.status || 'open') as FindingStatus,
     ai_insight: insight && typeof insight === 'object' ? insight : undefined,
-    created_at: raw.created_at || new Date().toISOString(),
+    created_at: raw.created_at || '',
+    first_seen_at: raw.first_seen_at || undefined,
   };
 }
 
@@ -229,564 +328,338 @@ function normalizeAgent(raw: any): RemoteAgent {
 }
 
 function normalizeSchedule(raw: any): Schedule {
-  let cfg = raw.scan_config || {};
-  if (typeof cfg === 'string') {
-    try { cfg = JSON.parse(cfg); } catch { cfg = {}; }
-  } else if (raw.scan_config_json) {
-    try { cfg = JSON.parse(raw.scan_config_json); } catch { cfg = {}; }
-  }
+  const cfg: Record<string, any> = raw.scan_config && typeof raw.scan_config === 'object'
+    ? raw.scan_config
+    : parseMaybeJson<Record<string, any>>(raw.scan_config ?? raw.scan_config_json, {});
+  const dayOfMonth = Number(raw.day_of_month ?? cfg.day_of_month);
 
   return {
     id: String(raw.id ?? raw.schedule_id),
     org_id: String(raw.org_id),
-    name: raw.name || 'Pianificazione',
+    name: raw.name || tr('Schedule', 'Pianificazione'),
     targets: raw.targets || '',
-    profile: raw.profile || cfg.profile || 'Full Purple Assessment (Rete + Web)',
+    profile: raw.profile || cfg.profile || '',
     frequency: (raw.frequency || 'weekly') as Schedule['frequency'],
     cron_expr: raw.cron_expr || undefined,
-    time_of_day: raw.time_of_day || '02:00',
-    day_of_week: typeof raw.day_of_week === 'number' ? raw.day_of_week : 1,
+    time_of_day: raw.time_of_day || undefined,
+    day_of_week: raw.day_of_week !== undefined && raw.day_of_week !== null ? String(raw.day_of_week).toUpperCase() : undefined,
+    day_of_month: Number.isFinite(dayOfMonth) && dayOfMonth > 0 ? dayOfMonth : undefined,
+    scan_config: cfg,
     enabled: Boolean(raw.enabled),
-    last_run: raw.last_run || 'Mai eseguito',
-    next_run: raw.next_run || 'Pianificato',
+    // Empty when the backend has no value: the view decides the wording.
+    last_run: raw.last_run || undefined,
+    next_run: raw.next_run || undefined,
   };
+}
+
+function normalizeHost(h: any): HostInfo {
+  return {
+    ip: h.ip || '',
+    hostname: h.hostname || h.ip || '',
+    os: h.os || '',
+    ports: (h.ports || []).map((p: any) => ({
+      port: p.port,
+      protocol: p.protocol || 'tcp',
+      state: p.state || 'open',
+      service: p.service || '',
+      version: p.version || '',
+      banner: p.banner || '',
+    })),
+    vulns_count: h.vulns_count || { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+  };
+}
+
+function normalizeLogin(data: any): LoginResponse {
+  storeToken(data.token);
+  return { ...data, user: data.user ? normalizeUser(data.user) : undefined };
+}
+
+type InstallResult = { success: boolean; message: string; version?: string; installed?: boolean };
+type TorResult = {
+  ok: boolean;
+  ip?: string;
+  is_tor?: boolean;
+  proxy_url?: string;
+  stopped?: boolean;
+  message?: string;
+  error?: string;
+  tor?: EngineStatus['tor'];
+};
+
+const enc = (v: string | number) => encodeURIComponent(String(v));
+const orgQuery = (orgId?: string) => (orgId && orgId !== 'ALL' ? `?org_id=${enc(orgId)}` : '');
+
+function installEngine(slug: string, label: string): Promise<InstallResult> {
+  return requestJson(`/system/install-${slug}`, tr(`${label} installation failed.`, `Installazione ${label} fallita.`), { method: 'POST' });
 }
 
 export const api = {
   // Authentication & 2FA
   async login(username: string, password: string): Promise<LoginResponse> {
-    const res = await fetch(`${API_BASE}/auth/login`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password })
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Credenziali non valide.' }));
-      throw new Error(err.detail || 'Accesso non riuscito');
-    }
-    const data: any = await res.json();
-    if (data.token) {
-      localStorage.setItem('uriel_token', data.token);
-    }
-    const rawUser = data.user;
-    return {
-      ...data,
-      user: rawUser ? {
-        id: rawUser.id || 1,
-        username: rawUser.username || username,
-        two_factor_enabled: Boolean(rawUser.two_factor_enabled ?? rawUser.totp_enabled),
-        totp_enabled: Boolean(rawUser.totp_enabled ?? rawUser.two_factor_enabled),
-      } : undefined
-    };
+    return normalizeLogin(await requestJson('/auth/login', tr('Invalid credentials.', 'Credenziali non valide.'), {
+      method: 'POST', json: { username, password },
+    }));
   },
 
   async verify2FA(temp_token: string, code: string): Promise<LoginResponse> {
-    const res = await fetch(`${API_BASE}/auth/verify-2fa`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ temp_token, code })
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Codice 2FA errato.' }));
-      throw new Error(err.detail || 'Verifica 2FA non riuscita');
-    }
-    const data: any = await res.json();
-    if (data.token) {
-      localStorage.setItem('uriel_token', data.token);
-    }
-    const rawUser = data.user;
-    return {
-      ...data,
-      user: rawUser ? {
-        id: rawUser.id || 1,
-        username: rawUser.username || 'admin',
-        two_factor_enabled: Boolean(rawUser.two_factor_enabled ?? rawUser.totp_enabled),
-        totp_enabled: Boolean(rawUser.totp_enabled ?? rawUser.two_factor_enabled),
-      } : undefined
-    };
+    return normalizeLogin(await requestJson('/auth/verify-2fa', tr('Wrong 2FA code.', 'Codice 2FA errato.'), {
+      method: 'POST', json: { temp_token, code },
+    }));
   },
 
   async getAuthMe(): Promise<{ user: AuthUser }> {
-    const res = await fetch(`${API_BASE}/auth/me`, {
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Non autenticato');
-    }
-    const data = await res.json();
-    const rawUser = data.user || data;
-    return {
-      user: {
-        id: rawUser.id || 1,
-        username: rawUser.username || 'admin',
-        two_factor_enabled: Boolean(rawUser.two_factor_enabled ?? rawUser.totp_enabled ?? data.totp_enabled),
-        totp_enabled: Boolean(rawUser.totp_enabled ?? rawUser.two_factor_enabled ?? data.totp_enabled),
-      }
-    };
+    const data = await requestJson('/auth/me', tr('Not signed in.', 'Non autenticato.'));
+    return { user: normalizeUser(data.user || data) };
+  },
+
+  /** True only on a local, never-configured install: the backend then allows the default-credentials hint. */
+  async getSetupHint(): Promise<boolean> {
+    const data = await requestJson('/system/status', '');
+    return data?.setup_hint === true;
   },
 
   async setup2FA(): Promise<Setup2FAResponse> {
-    const res = await fetch(`${API_BASE}/auth/2fa/setup`, {
-      method: 'POST',
-      headers: getAuthHeaders(true)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore setup 2FA' }));
-      throw new Error(err.detail || 'Impossibile configurare 2FA');
-    }
-    return await res.json();
+    return requestJson('/auth/2fa/setup', tr('2FA setup failed.', 'Impossibile configurare la 2FA.'), { method: 'POST' });
   },
 
-  async enable2FA(code: string): Promise<{ success: boolean; message: string }> {
-    const res = await fetch(`${API_BASE}/auth/2fa/enable`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify({ code })
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Codice 2FA non valido.' }));
-      throw new Error(err.detail || 'Verifica 2FA fallita');
-    }
-    return await res.json();
+  async enable2FA(code: string): Promise<{ success: boolean; message?: string }> {
+    const data = await requestJson('/auth/2fa/enable', tr('Invalid 2FA code.', 'Codice 2FA non valido.'), { method: 'POST', json: { code } });
+    storeToken(data.token);
+    return data;
   },
 
-  async disable2FA(password: string, code: string): Promise<{ success: boolean; message: string }> {
-    const res = await fetch(`${API_BASE}/auth/2fa/disable`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify({ password, code })
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Credenziali o codice 2FA non validi.' }));
-      throw new Error(err.detail || 'Disattivazione 2FA fallita');
-    }
-    return await res.json();
+  async disable2FA(password: string, code: string): Promise<{ success: boolean; message?: string }> {
+    const data = await requestJson('/auth/2fa/disable', tr('Wrong password or 2FA code.', 'Password o codice 2FA errati.'), { method: 'POST', json: { password, code } });
+    storeToken(data.token);
+    return data;
   },
 
   async logout(): Promise<void> {
-    try {
-      await fetch(`${API_BASE}/auth/logout`, {
-        method: 'POST',
-        headers: getAuthHeaders(false)
-      });
-    } catch {
-      // ignore network errors on logout
-    }
-    localStorage.removeItem('uriel_token');
+    const token = localStorage.getItem(TOKEN_KEY);
+    localStorage.removeItem(TOKEN_KEY);
+    if (!token) return;
+    // Outside request(): an already expired session must not raise the "expired" notice while leaving.
+    await fetch(`${API_BASE}/auth/logout`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
   },
 
-  async changePassword(current_password: string, new_password: string): Promise<{ success: boolean; message: string }> {
-    const res = await fetch(`${API_BASE}/auth/change-password`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify({ current_password, new_password })
+  async changePassword(current_password: string, new_password: string): Promise<{ success: boolean; message?: string }> {
+    const data = await requestJson('/auth/change-password', tr('Password change failed.', 'Cambio password fallito.'), {
+      method: 'POST', json: { current_password, new_password },
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Password attuale errata.' }));
-      throw new Error(err.detail || 'Cambio password fallito');
-    }
-    return await res.json();
+    // All other sessions end: this one goes on with the new token.
+    storeToken(data.token);
+    return data;
+  },
+
+  // Users & audit log (admin)
+  async getUsers(): Promise<ManagedUser[]> {
+    const data = await requestJson('/users', tr('Could not load users.', 'Impossibile caricare gli utenti.'));
+    return Array.isArray(data) ? data : [];
+  },
+
+  async createUser(payload: { username: string; password: string; role: UserRole }): Promise<void> {
+    await request('/users', tr('Could not create the user.', "Impossibile creare l'utente."), { method: 'POST', json: payload });
+  },
+
+  async updateUser(id: number, updates: { role?: UserRole; disabled?: boolean; password?: string; reset_2fa?: boolean }): Promise<void> {
+    await request(`/users/${id}`, tr('Could not update the user.', "Impossibile aggiornare l'utente."), { method: 'PATCH', json: updates });
+  },
+
+  async deleteUser(id: number): Promise<void> {
+    await request(`/users/${id}`, tr('Could not delete the user.', "Impossibile eliminare l'utente."), { method: 'DELETE' });
+  },
+
+  async getAuditLog(limit = 200): Promise<AuditLogEntry[]> {
+    const data = await requestJson(`/audit-log?limit=${limit}`, tr('Could not load the audit log.', "Impossibile caricare il registro attività."));
+    return Array.isArray(data) ? data : [];
   },
 
   // Organizations
   async getOrganizations(): Promise<Organization[]> {
-    try {
-      const res = await fetch(`${API_BASE}/organizations`, { headers: getAuthHeaders(false) });
-      if (res.ok) {
-        const data = await res.json();
-        return Array.isArray(data) ? data.map(normalizeOrg) : [];
-      }
-    } catch (e) {
-      console.warn('Errore recupero organizzazioni:', e);
-    }
-    return [];
+    const data = await requestJson('/organizations', tr('Could not load organizations.', 'Impossibile caricare le organizzazioni.'));
+    return Array.isArray(data) ? data.map(normalizeOrg) : [];
   },
 
   async createOrganization(org: Omit<Organization, 'id' | 'created_at'>): Promise<Organization> {
-    const res = await fetch(`${API_BASE}/organizations`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify({
-        ...org,
-        logo_data: org.logo_url || '',
-        description: org.notes || '',
-      })
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore creazione organizzazione' }));
-      throw new Error(err.detail || 'Errore creazione organizzazione');
-    }
-    return normalizeOrg(await res.json());
+    return normalizeOrg(await requestJson('/organizations', tr('Could not create the organization.', "Errore creazione organizzazione."), {
+      method: 'POST', json: { ...org, logo_data: org.logo_url || '', description: org.notes || '' },
+    }));
   },
 
   async updateOrganization(id: string, updates: Partial<Organization>): Promise<Organization> {
-    const res = await fetch(`${API_BASE}/organizations/${id}`, {
-      method: 'PUT',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify({
-        ...updates,
-        logo_data: updates.logo_url,
-        description: updates.notes,
-      })
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore aggiornamento organizzazione' }));
-      throw new Error(err.detail || 'Errore aggiornamento organizzazione');
-    }
-    return normalizeOrg(await res.json());
+    return normalizeOrg(await requestJson(`/organizations/${enc(id)}`, tr('Could not update the organization.', 'Errore aggiornamento organizzazione.'), {
+      method: 'PUT', json: { ...updates, logo_data: updates.logo_url, description: updates.notes },
+    }));
   },
 
-  async deleteOrganization(id: string): Promise<boolean> {
-    const res = await fetch(`${API_BASE}/organizations/${id}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(false)
-    });
-    return res.ok;
+  async deleteOrganization(id: string): Promise<void> {
+    await request(`/organizations/${enc(id)}`, tr('Could not delete the organization.', "Impossibile eliminare l'organizzazione."), { method: 'DELETE' });
   },
 
   // Scanner Profile & Branding
   async getScannerProfile(): Promise<ScannerProfile> {
-    try {
-      const res = await fetch(`${API_BASE}/settings`, { headers: getAuthHeaders(false) });
-      if (res.ok) {
-        return normalizeProfile(await res.json());
-      }
-    } catch (e) {
-      console.warn('Errore recupero impostazioni scanner:', e);
-    }
-    return DEFAULT_SCANNER_PROFILE;
+    return normalizeProfile(await requestJson('/settings', tr('Could not load the settings.', 'Impossibile caricare le impostazioni.')));
   },
 
-  async updateScannerProfile(profile: Partial<ScannerProfile>): Promise<ScannerProfile> {
-    const res = await fetch(`${API_BASE}/settings`, {
-      method: 'PUT',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(profile)
-    });
-    if (!res.ok) {
-      throw new Error('Errore nel salvataggio del profilo MSSP');
-    }
-    return normalizeProfile(await res.json());
+  async updateScannerProfile(profile: ScannerProfileUpdate): Promise<ScannerProfile> {
+    return normalizeProfile(await requestJson('/settings', tr('Could not save the settings.', 'Errore nel salvataggio delle impostazioni.'), {
+      method: 'PUT', json: profile,
+    }));
   },
 
   async clearAiApiKey(): Promise<ScannerProfile> {
-    const res = await fetch(`${API_BASE}/settings/ai-api-key`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Errore durante la rimozione della chiave API');
-    }
-    return normalizeProfile(await res.json());
+    return normalizeProfile(await requestJson('/settings/ai-api-key', tr('Could not remove the API key.', 'Errore durante la rimozione della chiave API.'), { method: 'DELETE' }));
   },
 
-  // Engine Status & Nuclei Installer
+  async testWebhook(url?: string): Promise<{ success: boolean; message: string }> {
+    return requestJson('/settings/test-webhook', tr('Webhook test failed.', 'Test del webhook fallito.'), { method: 'POST', json: url ? { url } : {} });
+  },
+
+  // Engine Status & Installers
   async getEngineStatus(): Promise<EngineStatus> {
-    try {
-      const res = await fetch(`${API_BASE}/system/status`, { headers: getAuthHeaders(false) });
-      if (res.ok) {
-        const raw = await res.json();
-        if (raw.engines) {
-          return {
-            nmap: {
-              available: Boolean(raw.engines.nmap?.installed ?? raw.engines.nmap?.available ?? false),
-              version: raw.engines.nmap?.version || 'Nmap 7.95',
-              scripts_count: raw.engines.nmap?.nse_count || raw.engines.nmap?.scripts_count || 609,
-            },
-            nuclei: {
-              available: Boolean(raw.engines.nuclei?.installed ?? raw.engines.nuclei?.available ?? false),
-              version: raw.engines.nuclei?.version || undefined,
-            },
-            zap: {
-              available: Boolean(raw.engines.zap?.installed ?? raw.engines.zap?.available ?? false),
-              version: raw.engines.zap?.version || undefined,
-              mode: raw.engines.zap?.mode || undefined,
-            },
-            tor: {
-              available: Boolean(raw.engines.tor?.installed ?? raw.engines.tor?.available ?? false),
-              installed: Boolean(raw.engines.tor?.installed ?? false),
-              version: raw.engines.tor?.version || undefined,
-              running: Boolean(raw.engines.tor?.running ?? false),
-              socks_port: raw.engines.tor?.socks_port,
-              control_port: raw.engines.tor?.control_port,
-              proxy_url: raw.engines.tor?.proxy_url || undefined,
-            },
-            subfinder: {
-              available: Boolean(raw.engines.subfinder?.installed ?? raw.engines.subfinder?.available ?? false),
-              installed: Boolean(raw.engines.subfinder?.installed ?? false),
-              version: raw.engines.subfinder?.version || undefined,
-            },
-            httpx: {
-              available: Boolean(raw.engines.httpx?.installed ?? raw.engines.httpx?.available ?? false),
-              installed: Boolean(raw.engines.httpx?.installed ?? false),
-              version: raw.engines.httpx?.version || undefined,
-            },
-            feroxbuster: {
-              available: Boolean(raw.engines.feroxbuster?.installed ?? raw.engines.feroxbuster?.available ?? false),
-              installed: Boolean(raw.engines.feroxbuster?.installed ?? false),
-              version: raw.engines.feroxbuster?.version || undefined,
-            },
-            subzy: {
-              available: Boolean(raw.engines.subzy?.installed ?? raw.engines.subzy?.available ?? false),
-              installed: Boolean(raw.engines.subzy?.installed ?? false),
-              version: raw.engines.subzy?.version || undefined,
-              fingerprints_count: raw.engines.subzy?.fingerprints_count ?? 0,
-            },
-            native: {
-              available: true,
-            },
-            ai: {
-              configured: Boolean(raw.system?.ai_configured),
-              provider: raw.system?.ai_provider || 'Google Gemini',
-              model: raw.system?.ai_model || 'gemini-2.5-flash',
-            },
-            bootstrap: raw.bootstrap,
-          };
-        }
-        return raw;
-      }
-    } catch (e) {
-      console.warn('Errore stato motori:', e);
-    }
+    const raw = await requestJson('/system/status', tr('Could not read the engine status.', 'Impossibile leggere lo stato dei motori.'));
+    if (!raw.engines) throw new ApiError(tr('Could not read the engine status.', 'Impossibile leggere lo stato dei motori.'), 200);
     return {
-      nmap: { available: false, version: 'Non rilevato', scripts_count: 0 },
-      nuclei: { available: false },
-      zap: { available: false },
-      tor: { available: false, installed: false, running: false },
-      subfinder: { available: false },
-      httpx: { available: false },
-      feroxbuster: { available: false },
-      subzy: { available: false },
-      native: { available: true },
-      ai: { configured: false, provider: 'None', model: '' }
+      nmap: {
+        available: Boolean(raw.engines.nmap?.installed ?? raw.engines.nmap?.available ?? false),
+        version: raw.engines.nmap?.version || undefined,
+        scripts_count: raw.engines.nmap?.nse_count || raw.engines.nmap?.scripts_count || 0,
+      },
+      nuclei: {
+        available: Boolean(raw.engines.nuclei?.installed ?? raw.engines.nuclei?.available ?? false),
+        version: raw.engines.nuclei?.version || undefined,
+      },
+      zap: {
+        available: Boolean(raw.engines.zap?.installed ?? raw.engines.zap?.available ?? false),
+        version: raw.engines.zap?.version || undefined,
+        mode: raw.engines.zap?.mode || undefined,
+      },
+      tor: {
+        available: Boolean(raw.engines.tor?.installed ?? raw.engines.tor?.available ?? false),
+        installed: Boolean(raw.engines.tor?.installed ?? false),
+        version: raw.engines.tor?.version || undefined,
+        running: Boolean(raw.engines.tor?.running ?? false),
+        socks_port: raw.engines.tor?.socks_port,
+        control_port: raw.engines.tor?.control_port,
+        proxy_url: raw.engines.tor?.proxy_url || undefined,
+      },
+      subfinder: {
+        available: Boolean(raw.engines.subfinder?.installed ?? raw.engines.subfinder?.available ?? false),
+        installed: Boolean(raw.engines.subfinder?.installed ?? false),
+        version: raw.engines.subfinder?.version || undefined,
+      },
+      httpx: {
+        available: Boolean(raw.engines.httpx?.installed ?? raw.engines.httpx?.available ?? false),
+        installed: Boolean(raw.engines.httpx?.installed ?? false),
+        version: raw.engines.httpx?.version || undefined,
+      },
+      feroxbuster: {
+        available: Boolean(raw.engines.feroxbuster?.installed ?? raw.engines.feroxbuster?.available ?? false),
+        installed: Boolean(raw.engines.feroxbuster?.installed ?? false),
+        version: raw.engines.feroxbuster?.version || undefined,
+      },
+      subzy: {
+        available: Boolean(raw.engines.subzy?.installed ?? raw.engines.subzy?.available ?? false),
+        installed: Boolean(raw.engines.subzy?.installed ?? false),
+        version: raw.engines.subzy?.version || undefined,
+        fingerprints_count: raw.engines.subzy?.fingerprints_count ?? 0,
+      },
+      native: {
+        available: true,
+      },
+      ai: {
+        configured: Boolean(raw.system?.ai_configured),
+        provider: raw.system?.ai_provider || '',
+        model: raw.system?.ai_model || '',
+      },
+      bootstrap: raw.bootstrap,
     };
   },
 
-  async installNmap(): Promise<{ success: boolean; message: string; version?: string }> {
-    const res = await fetch(`${API_BASE}/system/install-nmap`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Installazione Nmap fallita');
-    }
-    return await res.json();
-  },
-
-  async installNuclei(): Promise<{ success: boolean; message: string; version?: string }> {
-    const res = await fetch(`${API_BASE}/system/install-nuclei`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Installazione Nuclei fallita');
-    }
-    return await res.json();
-  },
-
-  async installZap(): Promise<{ success: boolean; message: string; version?: string }> {
-    const res = await fetch(`${API_BASE}/system/install-zap`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Installazione OWASP ZAP fallita');
-    }
-    return await res.json();
-  },
-
-  async installSubfinder(): Promise<{ success: boolean; message: string; version?: string }> {
-    const res = await fetch(`${API_BASE}/system/install-subfinder`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) throw new Error('Installazione Subfinder fallita');
-    return await res.json();
-  },
-
-  async installHttpx(): Promise<{ success: boolean; message: string; version?: string }> {
-    const res = await fetch(`${API_BASE}/system/install-httpx`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) throw new Error('Installazione ProjectDiscovery httpx fallita');
-    return await res.json();
-  },
-
-  async installFeroxbuster(): Promise<{ success: boolean; message: string; version?: string }> {
-    const res = await fetch(`${API_BASE}/system/install-feroxbuster`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) throw new Error('Installazione Feroxbuster fallita');
-    return await res.json();
-  },
-
-  async installSubzy(): Promise<{ success: boolean; message: string; version?: string }> {
-    const res = await fetch(`${API_BASE}/system/install-subzy`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) throw new Error('Aggiornamento Subzy Fingerprints fallito');
-    return await res.json();
-  },
+  installNmap: () => installEngine('nmap', 'Nmap'),
+  installNuclei: () => installEngine('nuclei', 'Nuclei'),
+  installZap: () => installEngine('zap', 'OWASP ZAP'),
+  installSubfinder: () => installEngine('subfinder', 'Subfinder'),
+  installHttpx: () => installEngine('httpx', 'ProjectDiscovery httpx'),
+  installFeroxbuster: () => installEngine('feroxbuster', 'Feroxbuster'),
+  installSubzy: () => installEngine('subzy', 'Subzy'),
+  installTor: () => installEngine('tor', 'Tor'),
+  installProwler: () => installEngine('prowler', 'Prowler'),
 
   async getWordlists(): Promise<{ dns: WordlistItem[]; web: WordlistItem[] }> {
-    const res = await fetch(`${API_BASE}/wordlists`, { headers: getAuthHeaders(false) });
-    if (!res.ok) return { dns: [], web: [] };
-    return await res.json();
+    return requestJson('/wordlists', tr('Could not load wordlists.', 'Impossibile caricare le wordlist.'));
   },
 
   async uploadWordlist(category: 'dns' | 'web', file: File): Promise<{ success: boolean; wordlist: WordlistItem }> {
     const form = new FormData();
     form.append('category', category);
     form.append('file', file);
-    const res = await fetch(`${API_BASE}/wordlists/upload`, {
-      method: 'POST',
-      headers: getAuthHeaders(false),
-      body: form,
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Upload wordlist fallito' }));
-      throw new Error(err.detail || 'Upload wordlist fallito');
-    }
-    return await res.json();
+    return requestJson('/wordlists/upload', tr('Wordlist upload failed.', 'Upload wordlist fallito.'), { method: 'POST', form });
   },
 
-  async deleteWordlist(category: 'dns' | 'web', filename: string): Promise<boolean> {
-    const res = await fetch(`${API_BASE}/wordlists/${encodeURIComponent(category)}/${encodeURIComponent(filename)}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(false),
-    });
-    return res.ok;
+  async deleteWordlist(category: 'dns' | 'web', filename: string): Promise<void> {
+    await request(`/wordlists/${enc(category)}/${enc(filename)}`, tr('Could not delete the wordlist.', 'Impossibile eliminare la wordlist.'), { method: 'DELETE' });
   },
 
-  async installTor(): Promise<{ success: boolean; message: string; version?: string }> {
-    const res = await fetch(`${API_BASE}/system/install-tor`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Installazione Tor fallita');
-    }
-    return await res.json();
+  async startTor(): Promise<TorResult> {
+    return requestJson('/system/tor/start', tr('Tor start failed.', 'Avvio demone Tor fallito.'), { method: 'POST' });
   },
 
-  async startTor(): Promise<{ ok: boolean; ip?: string; is_tor?: boolean; proxy_url?: string; error?: string; tor?: EngineStatus['tor'] }> {
-    const res = await fetch(`${API_BASE}/system/tor/start`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Avvio demone Tor fallito' }));
-      throw new Error(err.detail || 'Avvio demone Tor fallito');
-    }
-    return await res.json();
+  async stopTor(): Promise<TorResult> {
+    return requestJson('/system/tor/stop', tr('Tor stop failed.', 'Arresto demone Tor fallito.'), { method: 'POST' });
   },
 
-  async stopTor(): Promise<{ ok: boolean; stopped?: boolean; message?: string; tor?: EngineStatus['tor'] }> {
-    const res = await fetch(`${API_BASE}/system/tor/stop`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Arresto demone Tor fallito');
-    }
-    return await res.json();
+  async newTorIdentity(): Promise<TorResult> {
+    return requestJson('/system/tor/new-identity', tr('Tor circuit rotation failed.', 'Rotazione circuito Tor fallita.'), { method: 'POST' });
   },
 
-  async newTorIdentity(): Promise<{ ok: boolean; ip?: string; is_tor?: boolean; message?: string; error?: string; tor?: EngineStatus['tor'] }> {
-    const res = await fetch(`${API_BASE}/system/tor/new-identity`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Rotazione circuito Tor fallita' }));
-      throw new Error(err.detail || 'Rotazione circuito Tor fallita');
-    }
-    return await res.json();
-  },
-
-  async testProxy(proxyUrl: string): Promise<{ ok: boolean; ip?: string; is_tor?: boolean; proxy_url?: string; error?: string }> {
-    const res = await fetch(`${API_BASE}/system/proxy/test`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify({ proxy_url: proxyUrl })
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Test proxy fallito' }));
-      throw new Error(err.detail || 'Test proxy fallito');
-    }
-    return await res.json();
+  async testProxy(proxyUrl: string): Promise<TorResult> {
+    return requestJson('/system/proxy/test', tr('Proxy test failed.', 'Test proxy fallito.'), { method: 'POST', json: { proxy_url: proxyUrl } });
   },
 
   async installAllEngines(): Promise<{ started: boolean; bootstrap?: EngineStatus['bootstrap'] }> {
-    const res = await fetch(`${API_BASE}/system/install-all-engines`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Avvio installazione motori fallito');
-    }
-    return await res.json();
+    return requestJson('/system/install-all-engines', tr('Could not start the engine installation.', 'Avvio installazione motori fallito.'), { method: 'POST' });
   },
 
   async resetAllData(includeOrganizations = false): Promise<{ success: boolean; message: string }> {
-    const res = await fetch(`${API_BASE}/system/reset-data?include_organizations=${includeOrganizations}`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Errore durante il reset del database.');
-    }
-    return await res.json();
+    return requestJson(`/system/reset-data?include_organizations=${includeOrganizations}`, tr('Database reset failed.', 'Errore durante il reset del database.'), { method: 'POST' });
   },
 
   async seedDemoData(): Promise<{ success: boolean; message: string }> {
-    const res = await fetch(`${API_BASE}/system/seed-demo`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Errore durante il ripristino dei dati demo.');
-    }
-    return await res.json();
+    return requestJson('/system/seed-demo', tr('Could not load the demo data.', 'Errore durante il ripristino dei dati demo.'), { method: 'POST' });
   },
 
   async testAIConnection(config: { provider: string; api_key?: string; model: string; base_url?: string }): Promise<{ success: boolean; message: string }> {
-    const res = await fetch(`${API_BASE}/ai/test`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(config)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore test AI' }));
-      throw new Error(err.detail || 'Connessione AI non riuscita');
-    }
-    return await res.json();
+    return requestJson('/ai/test', tr('AI connection failed.', 'Connessione AI non riuscita.'), { method: 'POST', json: config });
   },
 
   // Scans
-  async getScans(orgId?: string): Promise<Scan[]> {
-    try {
-      const url = orgId ? `${API_BASE}/scans?org_id=${encodeURIComponent(orgId)}` : `${API_BASE}/scans`;
-      const res = await fetch(url, { headers: getAuthHeaders(false) });
-      if (res.ok) {
-        const data = await res.json();
-        return Array.isArray(data) ? data.map(normalizeScan) : [];
-      }
-    } catch (e) {
-      console.warn('Errore recupero scansioni:', e);
-    }
-    return [];
+  /** `light` leaves out logs, hosts and AI analysis; `ids` returns only those scans, in full. */
+  async getScans(opts: { orgId?: string; light?: boolean; ids?: string[]; signal?: AbortSignal } = {}): Promise<Scan[]> {
+    const params = new URLSearchParams();
+    if (opts.orgId) params.set('org_id', opts.orgId);
+    if (opts.light) params.set('light', 'true');
+    if (opts.ids) params.set('ids', opts.ids.slice(0, 50).join(','));
+    const qs = params.toString();
+    const data = await requestJson(`/scans${qs ? `?${qs}` : ''}`, tr('Could not load the scans.', 'Impossibile caricare le scansioni.'), { signal: opts.signal });
+    return Array.isArray(data) ? data.map(normalizeScan) : [];
   },
 
   async getScan(id: string): Promise<Scan> {
-    const res = await fetch(`${API_BASE}/scans/${id}`, { headers: getAuthHeaders(false) });
-    if (!res.ok) {
-      throw new Error(`Scansione #${id} non trovata`);
-    }
-    return normalizeScan(await res.json());
+    return normalizeScan(await requestJson(`/scans/${enc(id)}`, tr(`Scan #${id} not found.`, `Scansione #${id} non trovata.`)));
+  },
+
+  async getScanDiff(id: string, baseId?: string): Promise<ScanDiff> {
+    const raw = await requestJson(`/scans/${enc(id)}/diff${baseId ? `?base=${enc(baseId)}` : ''}`, tr('Could not compare the scans.', 'Impossibile confrontare le scansioni.'));
+    const list = (v: any) => (Array.isArray(v) ? v.map(normalizeFinding) : []);
+    return {
+      base_scan_id: raw.base_scan_id !== null && raw.base_scan_id !== undefined ? String(raw.base_scan_id) : null,
+      base_scan_name: raw.base_scan?.name || undefined,
+      base_scan_date: raw.base_scan?.completed_at || raw.base_scan?.started_at || undefined,
+      new: list(raw.new),
+      resolved: list(raw.resolved),
+      persisting: list(raw.persisting),
+    };
   },
 
   async createScan(scanData: {
@@ -822,164 +695,76 @@ export const api = {
     enable_external_osint?: boolean;
     internal_ad_config?: Record<string, any>;
   }): Promise<Scan> {
-    const res = await fetch(`${API_BASE}/scans`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(scanData)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore creazione scansione' }));
-      throw new Error(err.detail || 'Impossibile avviare la scansione');
-    }
-    return normalizeScan(await res.json());
+    return normalizeScan(await requestJson('/scans', tr('Could not start the scan.', 'Impossibile avviare la scansione.'), { method: 'POST', json: scanData }));
   },
 
-  async stopScan(id: string): Promise<boolean> {
-    const res = await fetch(`${API_BASE}/scans/${id}/stop`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    return res.ok;
+  async stopScan(id: string): Promise<void> {
+    await request(`/scans/${enc(id)}/stop`, tr('Could not stop the scan.', 'Impossibile interrompere la scansione.'), { method: 'POST' });
   },
 
-  async deleteScan(id: string): Promise<boolean> {
-    const res = await fetch(`${API_BASE}/scans/${id}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(false)
-    });
-    return res.ok;
+  async deleteScan(id: string): Promise<void> {
+    await request(`/scans/${enc(id)}`, tr('Could not delete the scan.', 'Impossibile eliminare la scansione.'), { method: 'DELETE' });
   },
 
   // Remote Probes & Agents
   async getAgents(orgId?: string): Promise<RemoteAgent[]> {
-    try {
-      const url = orgId ? `${API_BASE}/agents?org_id=${encodeURIComponent(orgId)}` : `${API_BASE}/agents`;
-      const res = await fetch(url, { headers: getAuthHeaders(false) });
-      if (res.ok) {
-        const data = await res.json();
-        return Array.isArray(data) ? data.map(normalizeAgent) : [];
-      }
-    } catch (e) {
-      console.warn('Errore recupero sonde remote:', e);
-    }
-    return [];
+    const data = await requestJson(`/agents${orgQuery(orgId)}`, tr('Could not load the remote probes.', 'Impossibile caricare le sonde remote.'));
+    return Array.isArray(data) ? data.map(normalizeAgent) : [];
   },
 
   async createAgent(payload: { org_id: string; name: string }): Promise<RemoteAgent> {
-    const res = await fetch(`${API_BASE}/agents`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore creazione sonda remota' }));
-      throw new Error(err.detail || 'Errore creazione sonda remota');
-    }
-    return normalizeAgent(await res.json());
+    return normalizeAgent(await requestJson('/agents', tr('Could not create the remote probe.', 'Errore creazione sonda remota.'), { method: 'POST', json: payload }));
   },
 
-  async deleteAgent(id: string): Promise<boolean> {
-    const res = await fetch(`${API_BASE}/agents/${id}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(false)
-    });
-    return res.ok;
+  async deleteAgent(id: string): Promise<void> {
+    await request(`/agents/${enc(id)}`, tr('Could not delete the remote probe.', 'Impossibile eliminare la sonda remota.'), { method: 'DELETE' });
   },
 
   async downloadProbeScript(): Promise<void> {
-    const res = await fetch(`${API_BASE}/agents/probe-script`, {
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore download probe script' }));
-      throw new Error(err.detail || 'Impossibile scaricare urielscan_probe.py');
-    }
-    await triggerBlobDownload(res, 'urielscan_probe.py');
+    await triggerBlobDownload(await request('/agents/probe-script', tr('Could not download urielscan_probe.py.', 'Impossibile scaricare urielscan_probe.py.')), 'urielscan_probe.py');
   },
 
   // Findings
   async getFindings(scanId?: string, orgId?: string): Promise<Finding[]> {
-    try {
-      const params = new URLSearchParams();
-      if (scanId) params.append('scan_id', scanId);
-      if (orgId) params.append('org_id', orgId);
-      const url = scanId ? `${API_BASE}/scans/${scanId}/findings` : `${API_BASE}/findings?${params.toString()}`;
-      const res = await fetch(url, { headers: getAuthHeaders(false) });
-      if (res.ok) {
-        const data = await res.json();
-        return Array.isArray(data) ? data.map(normalizeFinding) : [];
-      }
-    } catch (e) {
-      console.warn('Errore recupero findings:', e);
-    }
-    return [];
+    const path = scanId ? `/scans/${enc(scanId)}/findings` : `/findings${orgQuery(orgId)}`;
+    const data = await requestJson(path, tr('Could not load the findings.', 'Impossibile caricare i finding.'));
+    return Array.isArray(data) ? data.map(normalizeFinding) : [];
   },
 
   async updateFindingStatus(id: string, status: FindingStatus): Promise<Finding> {
-    const res = await fetch(`${API_BASE}/findings/${id}`, {
-      method: 'PATCH',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify({ status })
-    });
-    if (!res.ok) {
-      throw new Error('Impossibile aggiornare lo stato della vulnerabilità');
-    }
-    return normalizeFinding(await res.json());
+    return normalizeFinding(await requestJson(`/findings/${enc(id)}`, tr('Could not update the finding status.', 'Impossibile aggiornare lo stato della vulnerabilità.'), {
+      method: 'PATCH', json: { status },
+    }));
   },
 
   // NSE Catalog & Hosts
   async getNSEScripts(): Promise<NSEScript[]> {
-    try {
-      const res = await fetch(`${API_BASE}/nmap/scripts`, { headers: getAuthHeaders(false) });
-      if (res.ok) {
-        const raw = await res.json();
-        const list = Array.isArray(raw) ? raw : (raw.scripts || []);
-        return list.map((s: any) => ({
-          name: s.id || s.name,
-          categories: Array.isArray(s.categories) ? s.categories : [s.category || 'safe'],
-          description: s.name && s.id && s.name !== s.id ? `${s.name} — ${s.description || ''}` : (s.description || ''),
-          author: s.author,
-          arguments: s.arguments || (s.args ? [s.args] : []),
-        }));
-      }
-    } catch (e) {
-      console.warn('Errore catalogo NSE:', e);
-    }
-    return [];
+    const raw = await requestJson('/nmap/scripts', tr('Could not load the NSE catalog.', 'Impossibile caricare il catalogo NSE.'));
+    const list = Array.isArray(raw) ? raw : (raw.scripts || []);
+    return list.map((s: any) => ({
+      name: s.id || s.name,
+      categories: Array.isArray(s.categories) ? s.categories : [s.category || 'safe'],
+      description: s.name && s.id && s.name !== s.id ? `${s.name} — ${s.description || ''}` : (s.description || ''),
+      author: s.author,
+      arguments: s.arguments || (s.args ? [s.args] : []),
+    }));
   },
 
-  async getHosts(scanId?: string): Promise<HostInfo[]> {
-    try {
-      const url = scanId ? `${API_BASE}/scans/${scanId}/hosts` : `${API_BASE}/hosts`;
-      const res = await fetch(url, { headers: getAuthHeaders(false) });
-      if (res.ok) {
-        const raw = await res.json();
-        if (Array.isArray(raw)) {
-          return raw.map((h: any) => ({
-            ip: h.ip || '127.0.0.1',
-            hostname: h.hostname || h.ip,
-            os: h.os || 'Rilevato',
-            ports: (h.ports || []).map((p: any) => ({
-              port: p.port,
-              protocol: p.protocol || 'tcp',
-              state: p.state || 'open',
-              service: p.service || 'tcp',
-              version: p.version || '',
-              banner: p.banner || '',
-            })),
-            vulns_count: h.vulns_count || { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
-          }));
-        }
-      }
-    } catch (e) {
-      console.warn('Errore recupero hosts:', e);
-    }
-    return [];
+  async getHosts(scanId?: string): Promise<(HostInfo & { org_id?: string; scan_id?: string })[]> {
+    const raw = await requestJson(scanId ? `/scans/${enc(scanId)}/hosts` : '/hosts', tr('Could not load the hosts.', 'Impossibile caricare gli host.'));
+    return Array.isArray(raw)
+      ? raw.map((h: any) => ({
+          ...normalizeHost(h),
+          org_id: h.org_id !== undefined ? String(h.org_id) : undefined,
+          scan_id: h.scan_id !== undefined ? String(h.scan_id) : undefined,
+        }))
+      : [];
   },
 
   // AI Purple Team Analyst
   async analyzeWithAI(payload: {
     scan_id?: string;
+    /** Leave out to analyse every finding of the scan. */
     finding_ids?: string[];
     mode: 'purple' | 'red' | 'blue' | 'executive';
     extra_prompt?: string;
@@ -991,18 +776,9 @@ export const api = {
     mitre_techniques: { id: string; name: string; tactic: string; description: string }[];
     remediation_script?: string;
   }> {
-    const res = await fetch(`${API_BASE}/ai/analyze`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore durante l\'analisi AI.' }));
-      throw new Error(err.detail || 'Analisi AI fallita');
-    }
-    const raw = await res.json();
+    const raw = await requestJson('/ai/analyze', tr('AI analysis failed.', 'Analisi AI fallita.'), { method: 'POST', json: payload });
     return {
-      executive_summary: raw.executive_summary || 'Analisi completata.',
+      executive_summary: raw.executive_summary || '',
       red_team_paths: raw.red_team_paths || [],
       blue_team_priorities: raw.blue_team_priorities || [],
       mitre_techniques: raw.mitre_techniques || [],
@@ -1012,72 +788,29 @@ export const api = {
 
   // Schedules
   async getSchedules(orgId?: string): Promise<Schedule[]> {
-    try {
-      const url = orgId ? `${API_BASE}/schedules?org_id=${encodeURIComponent(orgId)}` : `${API_BASE}/schedules`;
-      const res = await fetch(url, { headers: getAuthHeaders(false) });
-      if (res.ok) {
-        const data = await res.json();
-        return Array.isArray(data) ? data.map(normalizeSchedule) : [];
-      }
-    } catch (e) {
-      console.warn('Errore recupero schedulazioni:', e);
-    }
-    return [];
+    const data = await requestJson(`/schedules${orgQuery(orgId)}`, tr('Could not load the schedules.', 'Impossibile caricare le pianificazioni.'));
+    return Array.isArray(data) ? data.map(normalizeSchedule) : [];
   },
 
   async createSchedule(schedule: Omit<Schedule, 'id' | 'last_run' | 'next_run'>): Promise<Schedule> {
-    const res = await fetch(`${API_BASE}/schedules`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(schedule)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore creazione pianificazione' }));
-      throw new Error(err.detail || 'Impossibile creare la pianificazione');
-    }
-    return normalizeSchedule(await res.json());
+    return normalizeSchedule(await requestJson('/schedules', tr('Could not create the schedule.', 'Impossibile creare la pianificazione.'), { method: 'POST', json: schedule }));
   },
 
   async updateSchedule(id: string, updates: Partial<Schedule>): Promise<Schedule> {
-    const res = await fetch(`${API_BASE}/schedules/${id}`, {
-      method: 'PUT',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(updates)
-    });
-    if (!res.ok) {
-      throw new Error('Errore aggiornamento pianificazione');
-    }
-    return normalizeSchedule(await res.json());
+    return normalizeSchedule(await requestJson(`/schedules/${enc(id)}`, tr('Could not update the schedule.', 'Errore aggiornamento pianificazione.'), { method: 'PUT', json: updates }));
   },
 
-  async deleteSchedule(id: string): Promise<boolean> {
-    const res = await fetch(`${API_BASE}/schedules/${id}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(false)
-    });
-    return res.ok;
+  async deleteSchedule(id: string): Promise<void> {
+    await request(`/schedules/${enc(id)}`, tr('Could not delete the schedule.', 'Impossibile eliminare la pianificazione.'), { method: 'DELETE' });
   },
 
   async runScheduleNow(id: string): Promise<{ success: boolean; scan_id: string }> {
-    const res = await fetch(`${API_BASE}/schedules/${id}/run`, {
-      method: 'POST',
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Impossibile eseguire la schedulazione');
-    }
-    const raw = await res.json();
+    const raw = await requestJson(`/schedules/${enc(id)}/run`, tr('Could not run the schedule.', 'Impossibile eseguire la pianificazione.'), { method: 'POST' });
     return { success: true, scan_id: String(raw.scan_id) };
   },
 
-  async downloadScanExport(scanId: string, format: 'csv' | 'txt' | 'pdf', lang: 'en' | 'it' = 'en'): Promise<void> {
-    const res = await fetch(`${API_BASE}/scans/${encodeURIComponent(scanId)}/export?format=${format}&lang=${lang}`, {
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore durante l\'esportazione' }));
-      throw new Error(err.detail || 'Esportazione fallita');
-    }
+  async downloadScanExport(scanId: string, format: ScanExportFormat, lang: 'en' | 'it' = 'en'): Promise<void> {
+    const res = await request(`/scans/${enc(scanId)}/export?format=${format}&lang=${lang}`, tr('Export failed.', 'Esportazione fallita.'));
     await triggerBlobDownload(res, `urielscan_${scanId === 'ALL' ? 'all_scans' : `scan_${scanId}`}.${format}`);
   },
 
@@ -1092,142 +825,70 @@ export const api = {
     include_host_topology: boolean;
     lang?: 'en' | 'it';
   }): Promise<void> {
-    const res = await fetch(`${API_BASE}/reports/export`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore nella generazione del report' }));
-      throw new Error(err.detail || 'Generazione report fallita');
-    }
+    const res = await request('/reports/export', tr('Report generation failed.', 'Generazione report fallita.'), { method: 'POST', json: payload });
     await triggerBlobDownload(res, `urielscan_report_scan_${payload.scan_id}.${payload.format}`);
   },
 
   // Saved Reports Management
   async getReports(orgId?: string): Promise<SavedReport[]> {
-    const url = orgId && orgId !== 'ALL' ? `${API_BASE}/reports?org_id=${encodeURIComponent(orgId)}` : `${API_BASE}/reports`;
-    const res = await fetch(url, { headers: getAuthHeaders(false) });
-    if (!res.ok) return [];
-    const data = await res.json();
+    const data = await requestJson(`/reports${orgQuery(orgId)}`, tr('Could not load the saved reports.', 'Impossibile caricare i report salvati.'));
     return Array.isArray(data) ? data : [];
   },
 
-  async deleteReport(reportId: string): Promise<boolean> {
-    const res = await fetch(`${API_BASE}/reports/${encodeURIComponent(reportId)}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(false)
-    });
-    return res.ok;
+  async deleteReport(reportId: string): Promise<void> {
+    await request(`/reports/${enc(reportId)}`, tr('Could not delete the report.', 'Impossibile eliminare il report.'), { method: 'DELETE' });
   },
 
-  async openSavedReport(reportId: string, download: boolean = false): Promise<void> {
-    const endpoint = download ? 'download' : 'view';
-    const res = await fetch(`${API_BASE}/reports/${encodeURIComponent(reportId)}/${endpoint}`, {
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      throw new Error('Failed to open saved report');
-    }
-    const contentType = res.headers.get('Content-Type') || '';
-    const isDocx = contentType.includes('wordprocessingml');
-    if (download || isDocx) {
-      const ext = contentType.includes('pdf') ? 'pdf' : isDocx ? 'docx' : 'html';
-      await triggerBlobDownload(res, `${reportId}.${ext}`);
-      return;
-    }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    window.open(url, '_blank', 'noopener,noreferrer');
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  async downloadSavedReport(reportId: string): Promise<void> {
+    const res = await request(`/reports/${enc(reportId)}/download`, tr('Could not download the report.', 'Impossibile scaricare il report.'));
+    await triggerBlobDownload(res, `${reportId}.${reportExtension(res)}`);
+  },
+
+  /**
+   * Content of a saved report for the in-app viewer. HTML is returned as text for a sandboxed frame:
+   * a blob: page would run with this app's origin and could read the session token.
+   * Returns null for formats a browser cannot show (DOCX): those are downloaded instead.
+   */
+  async viewSavedReport(reportId: string): Promise<{ kind: 'html'; html: string } | { kind: 'pdf'; blob: Blob } | null> {
+    const res = await request(`/reports/${enc(reportId)}/view`, tr('Could not open the report.', 'Impossibile aprire il report.'));
+    const ext = reportExtension(res);
+    if (ext === 'html') return { kind: 'html', html: await res.text() };
+    if (ext === 'pdf') return { kind: 'pdf', blob: new Blob([await res.arrayBuffer()], { type: 'application/pdf' }) };
+    await triggerBlobDownload(res, `${reportId}.${ext}`);
+    return null;
   },
 
   // Saved AI Purple Analyst Reports
   async getAiReports(orgId?: string): Promise<SavedAIReport[]> {
-    const url = orgId && orgId !== 'ALL' ? `${API_BASE}/ai/reports?org_id=${encodeURIComponent(orgId)}` : `${API_BASE}/ai/reports`;
-    const res = await fetch(url, { headers: getAuthHeaders(false) });
-    if (!res.ok) return [];
-    const data = await res.json();
+    const data = await requestJson(`/ai/reports${orgQuery(orgId)}`, tr('Could not load the AI reports.', 'Impossibile caricare i report AI.'));
     return Array.isArray(data) ? data : [];
   },
 
-  async deleteAiReport(reportId: string): Promise<boolean> {
-    const res = await fetch(`${API_BASE}/ai/reports/${encodeURIComponent(reportId)}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(false)
-    });
-    return res.ok;
+  async deleteAiReport(reportId: string): Promise<void> {
+    await request(`/ai/reports/${enc(reportId)}`, tr('Could not delete the AI report.', 'Impossibile eliminare il report AI.'), { method: 'DELETE' });
   },
 
   // NAT Loopback Guard Check
   async checkNatLoopback(targets: string): Promise<NatCheckResult> {
-    const res = await fetch(`${API_BASE}/network/nat-check?targets=${encodeURIComponent(targets)}`, {
-      headers: getAuthHeaders(false)
-    });
-    if (!res.ok) {
-      return { egress_public_ip: null, has_nat_loopback: false, loopback_targets: [], details: [] };
-    }
-    return await res.json();
+    return requestJson(`/network/nat-check?targets=${enc(targets)}`, tr('NAT check failed.', 'Verifica NAT fallita.'));
   },
 
   // Remote Probe Self-Contained Installers (.msi / .sh)
-  async downloadProbeInstaller(
-    agentId: string | number,
-    payload: { platform: 'windows_msi' | 'linux_sh'; server_url?: string; token?: string; insecure?: boolean }
-  ): Promise<void> {
-    const res = await fetch(`${API_BASE}/agents/${encodeURIComponent(String(agentId))}/installer`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Installer generation failed' }));
-      throw new Error(err.detail || 'Installer generation failed');
-    }
-    const ext = payload.platform === 'windows_msi' ? 'msi' : 'sh';
-    await triggerBlobDownload(res, `urielscan-probe-${agentId}.${ext}`);
-  },
-
+  /** Replaces the probe key only with `rotate: true`; otherwise 409 for a probe that already has one. */
   async createProbeInstallerLink(
     agentId: string | number,
-    payload: { platform: 'windows_msi' | 'linux_sh'; server_url?: string; token?: string; insecure?: boolean }
+    payload: { platform: 'windows_msi' | 'linux_sh'; server_url?: string; token?: string; insecure?: boolean; rotate?: boolean }
   ): Promise<ProbeInstallerPackage> {
-    const res = await fetch(`${API_BASE}/agents/${encodeURIComponent(String(agentId))}/installer-link`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(payload)
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Failed to prepare probe installer link' }));
-      throw new Error(err.detail || 'Failed to prepare probe installer link');
-    }
-    return await res.json();
+    return requestJson(`/agents/${enc(agentId)}/installer-link`, tr('Could not prepare the probe installer.', "Impossibile preparare l'installer della sonda."), { method: 'POST', json: payload });
   },
 
   async getCloudCatalog(): Promise<CloudCatalog> {
-    const res = await fetch(`${API_BASE}/cloud/catalog`, {
-      headers: getAuthHeaders(false),
-    });
-    if (!res.ok) throw new Error('Failed to load Cloud Security catalog');
-    return await res.json();
-  },
-
-  async installProwler(): Promise<{ success: boolean; message: string; installed?: boolean; version?: string }> {
-    const res = await fetch(`${API_BASE}/system/install-prowler`, {
-      method: 'POST',
-      headers: getAuthHeaders(false),
-    });
-    if (!res.ok) throw new Error('Failed to install Prowler');
-    return await res.json();
+    return requestJson('/cloud/catalog', tr('Could not load the Cloud Security catalog.', 'Impossibile caricare il catalogo Cloud Security.'));
   },
 
   async getCloudProfiles(orgId?: string): Promise<CloudProfile[]> {
-    const qs = orgId && orgId !== 'ALL' ? `?org_id=${encodeURIComponent(orgId)}` : '';
-    const res = await fetch(`${API_BASE}/cloud/profiles${qs}`, {
-      headers: getAuthHeaders(false),
-    });
-    if (!res.ok) throw new Error('Failed to fetch Cloud Profiles');
-    return await res.json();
+    const data = await requestJson(`/cloud/profiles${orgQuery(orgId)}`, tr('Could not load the cloud profiles.', 'Impossibile caricare i profili cloud.'));
+    return Array.isArray(data) ? data : [];
   },
 
   async createCloudProfile(payload: {
@@ -1237,24 +898,11 @@ export const api = {
     credentials: Record<string, string>;
     region?: string;
   }): Promise<CloudProfile> {
-    const res = await fetch(`${API_BASE}/cloud/profiles`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore salvataggio profilo cloud' }));
-      throw new Error(err.detail || 'Errore salvataggio profilo cloud');
-    }
-    return await res.json();
+    return requestJson('/cloud/profiles', tr('Could not save the cloud profile.', 'Errore salvataggio profilo cloud.'), { method: 'POST', json: payload });
   },
 
-  async deleteCloudProfile(profileId: string): Promise<boolean> {
-    const res = await fetch(`${API_BASE}/cloud/profiles/${encodeURIComponent(profileId)}`, {
-      method: 'DELETE',
-      headers: getAuthHeaders(false),
-    });
-    return res.ok;
+  async deleteCloudProfile(profileId: string): Promise<void> {
+    await request(`/cloud/profiles/${enc(profileId)}`, tr('Could not delete the cloud profile.', 'Impossibile eliminare il profilo cloud.'), { method: 'DELETE' });
   },
 
   async launchCloudScan(payload: {
@@ -1268,41 +916,20 @@ export const api = {
     services?: string[];
     severities?: string[];
   }): Promise<Scan> {
-    const res = await fetch(`${API_BASE}/cloud/scans`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Impossibile avviare audit Cloud Security' }));
-      throw new Error(err.detail || 'Impossibile avviare audit Cloud Security');
-    }
-    return normalizeScan(await res.json());
+    return normalizeScan(await requestJson('/cloud/scans', tr('Could not start the Cloud Security audit.', "Impossibile avviare l'audit Cloud Security."), { method: 'POST', json: payload }));
   },
 
   async getInternalCatalog(): Promise<InternalADCatalog> {
-    const res = await fetch(`${API_BASE}/internal/catalog`, {
-      headers: getAuthHeaders(false),
-    });
-    if (!res.ok) throw new Error('Failed to load Internal & AD catalog');
-    return await res.json();
+    return requestJson('/internal/catalog', tr('Could not load the Internal & AD catalog.', 'Impossibile caricare il catalogo Internal & AD.'));
   },
 
   async getInternalInterfaces(): Promise<NetworkInterfaceItem[]> {
-    const res = await fetch(`${API_BASE}/internal/interfaces`, {
-      headers: getAuthHeaders(false),
-    });
-    if (!res.ok) throw new Error('Failed to load network interfaces');
-    const data = await res.json();
+    const data = await requestJson('/internal/interfaces', tr('Could not load the network interfaces.', 'Impossibile caricare le interfacce di rete.'));
     return Array.isArray(data?.interfaces) ? data.interfaces : [];
   },
 
   async getResponderStatus(): Promise<ResponderSessionStatus> {
-    const res = await fetch(`${API_BASE}/internal/responder/status`, {
-      headers: getAuthHeaders(false),
-    });
-    if (!res.ok) throw new Error('Failed to load Responder status');
-    return await res.json();
+    return requestJson('/internal/responder/status', tr('Could not read the Responder status.', 'Impossibile leggere lo stato di Responder.'));
   },
 
   async startResponder(payload: {
@@ -1313,34 +940,15 @@ export const api = {
     protocols?: Record<string, boolean>;
     options?: Record<string, boolean>;
   }): Promise<ResponderSessionStatus> {
-    const res = await fetch(`${API_BASE}/internal/responder/start`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Impossibile avviare Responder' }));
-      throw new Error(err.detail || 'Impossibile avviare Responder');
-    }
-    return await res.json();
+    return requestJson('/internal/responder/start', tr('Could not start Responder.', 'Impossibile avviare Responder.'), { method: 'POST', json: payload });
   },
 
   async stopResponder(): Promise<ResponderSessionStatus> {
-    const res = await fetch(`${API_BASE}/internal/responder/stop`, {
-      method: 'POST',
-      headers: getAuthHeaders(false),
-    });
-    if (!res.ok) throw new Error('Impossibile fermare Responder');
-    return await res.json();
+    return requestJson('/internal/responder/stop', tr('Could not stop Responder.', 'Impossibile fermare Responder.'), { method: 'POST' });
   },
 
-  async installInternalTool(toolName: string): Promise<{ success: boolean; message: string; installed?: boolean }> {
-    const res = await fetch(`${API_BASE}/internal/install/${encodeURIComponent(toolName)}`, {
-      method: 'POST',
-      headers: getAuthHeaders(false),
-    });
-    if (!res.ok) throw new Error(`Failed to install ${toolName}`);
-    return await res.json();
+  async installInternalTool(toolName: string): Promise<InstallResult> {
+    return requestJson(`/internal/install/${enc(toolName)}`, tr(`${toolName} installation failed.`, `Installazione ${toolName} fallita.`), { method: 'POST' });
   },
 
   async launchInternalADScan(payload: {
@@ -1365,45 +973,35 @@ export const api = {
     responder_duration_sec: number;
     responder_interface?: string;
   }): Promise<Scan> {
-    const res = await fetch(`${API_BASE}/internal/scans`, {
-      method: 'POST',
-      headers: getAuthHeaders(true),
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Impossibile avviare audit Internal & AD' }));
-      throw new Error(err.detail || 'Impossibile avviare audit Internal & AD');
-    }
-    return normalizeScan(await res.json());
+    return normalizeScan(await requestJson('/internal/scans', tr('Could not start the Internal & AD audit.', "Impossibile avviare l'audit Internal & AD."), { method: 'POST', json: payload }));
   },
 
-  async uploadIdentityArchive(formData: FormData): Promise<Scan> {
-    const res = await fetch(`${API_BASE}/internal/analyze-upload`, {
-      method: 'POST',
-      headers: getAuthHeaders(false),
-      body: formData,
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: 'Errore analisi file BloodHound/AzureHound' }));
-      throw new Error(err.detail || 'Errore analisi file BloodHound/AzureHound');
-    }
-    return normalizeScan(await res.json());
+  async uploadIdentityArchive(form: FormData): Promise<Scan> {
+    return normalizeScan(await requestJson('/internal/analyze-upload', tr('Could not analyse the BloodHound/AzureHound file.', 'Errore analisi file BloodHound/AzureHound.'), { method: 'POST', form }));
   },
 
   async downloadInternalExport(scanId: string): Promise<void> {
-    const res = await fetch(`${API_BASE}/internal/exports/${encodeURIComponent(scanId)}`, {
-      headers: getAuthHeaders(false),
-    });
-    if (!res.ok) throw new Error('Archivio BloodHound/AzureHound non disponibile');
+    const res = await request(`/internal/exports/${enc(scanId)}`, tr('BloodHound/AzureHound archive not available.', 'Archivio BloodHound/AzureHound non disponibile.'));
     await triggerBlobDownload(res, `urielscan_ad_scan_${scanId}.zip`);
   },
 };
 
+export type ScanExportFormat = 'csv' | 'txt' | 'pdf' | 'json' | 'sarif';
+
+function reportExtension(res: Response): 'pdf' | 'docx' | 'html' {
+  const type = res.headers.get('Content-Type') || '';
+  if (type.includes('pdf')) return 'pdf';
+  return type.includes('wordprocessingml') ? 'docx' : 'html';
+}
+
 async function triggerBlobDownload(res: Response, fallbackFilename: string): Promise<void> {
   const blob = await res.blob();
   const disposition = res.headers.get('Content-Disposition') || '';
-  const match = disposition.match(/filename="?([^"]+)"?/i);
-  const filename = match?.[1] || fallbackFilename;
+  const match = disposition.match(/filename="?([^";]+)"?/i);
+  downloadBlob(blob, match?.[1] || fallbackFilename);
+}
+
+export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -1411,5 +1009,6 @@ async function triggerBlobDownload(res: Response, fallbackFilename: string): Pro
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  // Some browsers start reading the blob after click() returns.
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
 }

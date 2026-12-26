@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useId } from 'react';
 import { 
   AlertTriangle, 
   CheckCircle2, 
@@ -8,6 +8,7 @@ import {
   Loader2 
 } from 'lucide-react';
 import { useI18n } from '../i18n/LanguageContext';
+import { useDialog } from '../utils/ui';
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning';
 
@@ -33,9 +34,10 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const newToast: ToastItem = { id, type, message, title };
     setToasts((prev) => [...prev, newToast]);
 
+    // Problems stay long enough to be read.
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, type === 'error' || type === 'warning' ? 9000 : 4500);
   }, []);
 
   const removeToast = useCallback((id: string) => {
@@ -46,7 +48,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     <ToastContext.Provider value={{ showToast }}>
       {children}
       {/* Toast viewport */}
-      <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-md w-full pointer-events-none px-3">
+      <div role="status" aria-live="polite" className="fixed bottom-4 right-0 sm:right-4 z-[60] flex flex-col gap-2 max-w-md w-full pointer-events-none px-3">
         {toasts.map((toast) => {
           let borderClass = 'border-theme';
           let icon = <Info className="w-4 h-4 text-sky-400 shrink-0" />;
@@ -65,6 +67,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           return (
             <div
               key={toast.id}
+              role={toast.type === 'error' ? 'alert' : undefined}
               className={`pointer-events-auto flex items-start gap-3 p-3 card-industrial shadow-xl backdrop-blur-md transition-all animate-in fade-in slide-in-from-bottom-2 ${borderClass}`}
               style={{ backgroundColor: 'var(--bg-panel)' }}
             >
@@ -97,7 +100,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 export const useToast = (): ToastContextType => {
   const context = useContext(ToastContext);
   if (!context) {
-    throw new Error('useToast deve essere utilizzato all\'interno di un ToastProvider');
+    throw new Error('useToast must be used inside a ToastProvider');
   }
   return context;
 };
@@ -133,23 +136,24 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   const finalConfirmText = confirmText ?? L('Confirm', 'Conferma');
   const finalCancelText = cancelText ?? L('Cancel', 'Annulla');
 
-  // ESC key handler
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && isOpen && !isLoading) {
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, isLoading, onCancel]);
+  const titleId = useId();
+  const descriptionId = useId();
+  const dialogRef = useDialog(isOpen, () => {
+    if (!isLoading) onCancel();
+  });
 
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150">
-      <div 
-        className="card-industrial w-full max-w-md p-6 shadow-2xl relative border-theme overflow-hidden"
+    <div className="fixed inset-0 !mt-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descriptionId}
+        tabIndex={-1}
+        className="card-industrial w-full max-w-md max-h-[90vh] overflow-y-auto p-4 sm:p-6 shadow-2xl relative border-theme"
         style={{ backgroundColor: 'var(--bg-panel)' }}
       >
         <div className="flex items-start gap-3.5 mb-4">
@@ -157,10 +161,10 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
             <AlertTriangle className="w-5 h-5" />
           </div>
           <div className="flex-1 min-w-0">
-            <h3 className="text-sm font-bold text-theme-primary tracking-tight mb-1">
+            <h3 id={titleId} className="text-sm font-bold text-theme-primary tracking-tight mb-1">
               {title}
             </h3>
-            <p className="text-xs text-theme-secondary leading-relaxed">
+            <p id={descriptionId} className="text-xs text-theme-secondary leading-relaxed break-words">
               {description}
             </p>
           </div>
@@ -169,6 +173,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         <div className="flex items-center justify-end gap-2.5 mt-6 pt-3 border-t border-theme-subtle">
           <button
             type="button"
+            data-autofocus
             disabled={isLoading}
             onClick={onCancel}
             className="btn-secondary px-3.5 py-1.5 text-xs font-medium disabled:opacity-50"

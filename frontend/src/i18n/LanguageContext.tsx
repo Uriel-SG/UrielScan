@@ -1,8 +1,7 @@
-import React, { createContext, useContext, useState, useCallback } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect } from 'react';
+import { LANG_STORAGE_KEY, readStoredLang, setCurrentLang, type Language } from './lang';
 
-export type Language = 'en' | 'it';
-
-const STORAGE_KEY = 'urielscan_lang';
+export type { Language };
 
 interface LanguageContextValue {
   lang: Language;
@@ -19,20 +18,21 @@ const LanguageContext = createContext<LanguageContextValue>({
 });
 
 export const LanguageProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [lang, setLangState] = useState<Language>(() => {
-    try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved === 'en' || saved === 'it') return saved;
-    } catch {
-      // ignore storage errors
-    }
-    return 'en';
-  });
+  const [lang, setLangState] = useState<Language>(readStoredLang);
+
+  // Screen readers and browser translation rely on the document language.
+  useEffect(() => {
+    document.documentElement.lang = lang;
+    document.title = lang === 'it'
+      ? 'UrielScan | Piattaforma Purple Team & Network/Web Assessment'
+      : 'UrielScan | Purple Team & Network/Web Assessment Platform';
+  }, [lang]);
 
   const setLang = useCallback((next: Language) => {
+    setCurrentLang(next);
     setLangState(next);
     try {
-      localStorage.setItem(STORAGE_KEY, next);
+      localStorage.setItem(LANG_STORAGE_KEY, next);
     } catch {
       // ignore storage errors
     }

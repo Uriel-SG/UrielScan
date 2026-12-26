@@ -15,7 +15,10 @@ import {
 import { CloudCatalog, CloudProfile, Organization, Scan } from '../types';
 import { api } from '../services/api';
 import { useI18n } from '../i18n/LanguageContext';
-import { useToast } from './UIFeedback';
+import { useToast, ConfirmModal } from './UIFeedback';
+import { usePermissions } from '../utils/permissions';
+import { isActiveScan } from '../utils/scan';
+import { ScanStatusPill } from './ScanOutcome';
 
 interface CloudSecurityViewProps {
   organizations: Organization[];
@@ -38,6 +41,10 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
 }) => {
   const { L } = useI18n();
   const { showToast } = useToast();
+  const { canOperate, isAdmin } = usePermissions();
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [profileToDelete, setProfileToDelete] = useState<CloudProfile | null>(null);
+  const [deletingProfile, setDeletingProfile] = useState<boolean>(false);
 
   const [catalog, setCatalog] = useState<CloudCatalog | null>(null);
   const [profiles, setProfiles] = useState<CloudProfile[]>([]);
@@ -59,33 +66,45 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
   const [severities, setSeverities] = useState<string[]>(['critical', 'high', 'medium']);
   const [auditName, setAuditName] = useState<string>('Cloud Security Audit (AWS)');
 
+  // Follow the tenant chosen in the navbar, without undoing a choice made in this form
   useEffect(() => {
-    if (selectedOrgId && selectedOrgId !== 'ALL') {
-      setOrgId(selectedOrgId);
-    } else if (!orgId && organizations.length > 0) {
-      setOrgId(organizations[0].id);
-    }
-  }, [selectedOrgId, organizations, orgId]);
+    if (selectedOrgId && selectedOrgId !== 'ALL') setOrgId(selectedOrgId);
+  }, [selectedOrgId]);
+  useEffect(() => {
+    if (organizations.length > 0 && !organizations.some((o) => o.id === orgId)) setOrgId(organizations[0].id);
+  }, [organizations, orgId]);
 
-  const loadCloudData = async () => {
+  const loadCatalog = async () => {
     try {
-      const [cat, profs] = await Promise.all([
-        api.getCloudCatalog(),
-        api.getCloudProfiles(orgId || undefined),
-      ]);
-      setCatalog(cat);
-      setProfiles(profs);
+      setCatalog(await api.getCloudCatalog());
+      setCatalogError(null);
     } catch (err: any) {
-      showToast(err?.message || 'Errore caricamento Cloud Security', 'error');
+      setCatalogError(err.message);
     }
   };
 
   useEffect(() => {
-    loadCloudData();
+    loadCatalog();
+  }, []);
+
+  const loadProfiles = async (forOrg: string) => setProfiles(await api.getCloudProfiles(forOrg || undefined));
+
+  // Credentials and profiles belong to one client: never carry them over to another
+  useEffect(() => {
+    setSelectedProfileId('');
+    setCredentials({});
+    setProfiles([]);
+    let cancelled = false;
+    api.getCloudProfiles(orgId || undefined)
+      .then((p) => !cancelled && setProfiles(p))
+      .catch((err) => !cancelled && showToast(err.message, 'error'));
+    return () => {
+      cancelled = true;
+    };
   }, [orgId]);
 
   const providerSpec = catalog?.providers?.[provider];
-  const orgProfiles = profiles.filter((p) => p.provider === provider && (!orgId || p.org_id === orgId));
+  const orgProfiles = profiles.filter((p) => p.provider === provider && (!orgId || String(p.org_id) === orgId));
   const cloudScans = scans.filter(
     (s) => s.engines.includes('prowler') && (selectedOrgId === 'ALL' || s.org_id === selectedOrgId)
   );
@@ -107,15 +126,19 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
     setInstalling(true);
     try {
       const res = await api.installProwler();
-      showToast(res.message || 'Prowler installato.', res.success ? 'success' : 'error');
-      await loadCloudData();
+      showToast(res.message || (res.success ? L('Prowler installed.', 'Prowler installato.') : L('Prowler was not installed.', 'Prowler non è stato installato.')), res.success ? 'success' : 'error');
+      await loadCatalog();
       onRefreshData();
     } catch (err: any) {
-      showToast(err?.message || 'Installazione Prowler fallita', 'error');
+      showToast(err.message, 'error');
     } finally {
       setInstalling(false);
     }
   };
+
+  const filledCredentials = Object.fromEntries(
+    Object.entries(credentials).map(([k, v]) => [k, v.trim()]).filter(([, v]) => v)
+  );
 
   const handleSaveProfile = async () => {
     if (!orgId) {
@@ -126,40 +149,55 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
       showToast(L('Enter a profile name.', 'Inserisci un nome per il profilo.'), 'error');
       return;
     }
+    if (Object.keys(filledCredentials).length === 0) {
+      showToast(L('Enter the credentials to save in the profile.', 'Inserisci le credenziali da salvare nel profilo.'), 'error');
+      return;
+    }
     setSavingProfile(true);
     try {
       const created = await api.createCloudProfile({
         org_id: orgId,
         name: profileName.trim(),
         provider,
-        credentials,
+        credentials: filledCredentials,
         region,
       });
       showToast(L('Encrypted cloud profile saved.', 'Profilo cloud cifrato salvato.'), 'success');
       setShowSaveProfile(false);
       setProfileName('');
-      await loadCloudData();
-      setSelectedProfileId(created.id);
+      await loadProfiles(orgId);
+      setSelectedProfileId(String(created.id));
       setCredentials({});
     } catch (err: any) {
-      showToast(err?.message || 'Errore salvataggio profilo', 'error');
+      showToast(err.message, 'error');
     } finally {
       setSavingProfile(false);
     }
   };
 
-  const handleDeleteProfile = async (id: string) => {
-    const ok = await api.deleteCloudProfile(id);
-    if (ok) {
-      if (selectedProfileId === id) setSelectedProfileId('');
+  const confirmDeleteProfile = async () => {
+    if (!profileToDelete) return;
+    setDeletingProfile(true);
+    try {
+      await api.deleteCloudProfile(profileToDelete.id);
+      setProfiles((prev) => prev.filter((p) => p.id !== profileToDelete.id));
+      setSelectedProfileId((prev) => (prev === String(profileToDelete.id) ? '' : prev));
       showToast(L('Cloud profile deleted.', 'Profilo cloud eliminato.'), 'info');
-      await loadCloudData();
+      setProfileToDelete(null);
+    } catch (err: any) {
+      showToast(err.message, 'error');
+    } finally {
+      setDeletingProfile(false);
     }
   };
 
   const handleLaunchAudit = async () => {
     if (!orgId) {
       showToast(L('Select a target organization.', 'Seleziona organizzazione target.'), 'error');
+      return;
+    }
+    if (severities.length === 0) {
+      showToast(L('Select at least one severity.', 'Seleziona almeno una severità.'), 'error');
       return;
     }
     setLaunching(true);
@@ -173,7 +211,7 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
         name: auditName.trim() || `Cloud Security Audit (${provider.toUpperCase()})`,
         provider,
         profile_id: selectedProfileId || undefined,
-        credentials: Object.keys(credentials).length > 0 ? credentials : undefined,
+        credentials: !selectedProfileId && Object.keys(filledCredentials).length > 0 ? filledCredentials : undefined,
         region,
         compliance,
         services: cleanServices.length > 0 ? cleanServices : undefined,
@@ -182,13 +220,26 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
       showToast(L('Cloud Security audit launched.', 'Audit Cloud Security avviato.'), 'success');
       onScanCreated(created);
     } catch (err: any) {
-      showToast(err?.message || 'Errore avvio audit Cloud Security', 'error');
+      showToast(err.message, 'error');
     } finally {
       setLaunching(false);
     }
   };
 
   const prowlerInstalled = Boolean(catalog?.engine?.installed);
+  const launchBlock = !canOperate
+    ? L('Your role can only read.', 'Il tuo ruolo è di sola lettura.')
+    : catalogError
+    ? catalogError
+    : !catalog
+    ? L('Loading the catalog...', 'Caricamento catalogo...')
+    : !prowlerInstalled
+    ? L('Prowler is not installed on the server: install it to run an audit.', 'Prowler non è installato sul server: installalo per eseguire un audit.')
+    : organizations.length === 0
+    ? L('Create an organization first.', "Crea prima un'organizzazione.")
+    : severities.length === 0
+    ? L('Select at least one severity.', 'Seleziona almeno una severità.')
+    : null;
 
   return (
     <div className="space-y-6">
@@ -224,18 +275,20 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
           >
             {prowlerInstalled ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertTriangle className="w-3.5 h-3.5" />}
             <span>
-              {prowlerInstalled
+              {!catalog
+                ? (catalogError ? L('Prowler status unknown', 'Stato Prowler sconosciuto') : L('Checking Prowler...', 'Verifica Prowler...'))
+                : prowlerInstalled
                 ? `${L('Prowler Ready', 'Prowler Pronto')} (${catalog?.engine?.version || 'CLI'})`
                 : L('Prowler Not Installed', 'Prowler Non Installato')}
             </span>
           </div>
 
-          {!prowlerInstalled && (
+          {catalog && !prowlerInstalled && isAdmin && (
             <button
               type="button"
               disabled={installing}
               onClick={handleInstallProwler}
-              className="btn-primary px-3 py-1.5 text-xs font-semibold flex items-center space-x-1.5"
+              className="btn-primary px-3 py-1.5 text-xs font-semibold disabled:opacity-50 flex items-center space-x-1.5"
             >
               {installing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
               <span>{installing ? L('Installing...', 'Installazione...') : L('Install Prowler', 'Installa Prowler')}</span>
@@ -244,6 +297,13 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
         </div>
       </div>
 
+      {catalogError && (
+        <div role="alert" className="p-3 rounded border border-red-500/40 bg-red-950/20 text-xs text-red-400 flex flex-wrap items-center gap-3">
+          <span className="flex-1">{catalogError}</span>
+          <button type="button" onClick={loadCatalog} className="btn-secondary px-2.5 py-1">{L('Try again', 'Riprova')}</button>
+        </div>
+      )}
+
       {/* Main 2-Column Studio */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Left: Audit Configuration */}
@@ -251,10 +311,11 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
           <div className="card-industrial p-4 space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+                <label htmlFor="cloud-org" className="text-[11px] font-semibold text-theme-secondary block mb-1">
                   {L('Client Organization', 'Organizzazione Cliente')}
                 </label>
                 <select
+                  id="cloud-org"
                   value={orgId}
                   onChange={(e) => setOrgId(e.target.value)}
                   className="input-industrial w-full px-2.5 py-1.5 text-xs"
@@ -267,10 +328,11 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
                 </select>
               </div>
               <div>
-                <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+                <label htmlFor="cloud-name" className="text-[11px] font-semibold text-theme-secondary block mb-1">
                   {L('Audit Session Name', 'Nome Sessione Audit')}
                 </label>
                 <input
+                  id="cloud-name"
                   type="text"
                   value={auditName}
                   onChange={(e) => setAuditName(e.target.value)}
@@ -313,20 +375,22 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
                   <KeyRound className="w-3.5 h-3.5 text-theme-accent" />
                   <span>{L('Credentials & Encrypted Profiles', 'Credenziali & Profili Cifrati')}</span>
                 </div>
-                <button
+                {isAdmin && !selectedProfileId && <button
                   type="button"
+                  aria-expanded={showSaveProfile}
                   onClick={() => setShowSaveProfile((prev) => !prev)}
                   className="btn-secondary px-2 py-1 text-[11px] flex items-center space-x-1"
                 >
                   <Plus className="w-3 h-3" />
-                  <span>{L('Save Current Profile', 'Salva Profilo')}</span>
-                </button>
+                  <span>{L('Save as Profile', 'Salva come Profilo')}</span>
+                </button>}
               </div>
 
               {orgProfiles.length > 0 && (
                 <div className="flex items-center space-x-2">
                   <select
                     value={selectedProfileId}
+                    aria-label={L('Credential profile', 'Profilo credenziali')}
                     onChange={(e) => setSelectedProfileId(e.target.value)}
                     className="input-industrial flex-1 px-2.5 py-1.5 text-xs"
                   >
@@ -339,10 +403,11 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
                       </option>
                     ))}
                   </select>
-                  {selectedProfileId && (
+                  {isAdmin && selectedProfileId && (
                     <button
                       type="button"
-                      onClick={() => handleDeleteProfile(selectedProfileId)}
+                      onClick={() => setProfileToDelete(orgProfiles.find((p) => String(p.id) === selectedProfileId) || null)}
+                      aria-label={L('Delete Profile', 'Elimina Profilo')}
                       className="btn-secondary p-1.5 text-red-400 hover:border-red-500/60"
                       title={L('Delete Profile', 'Elimina Profilo')}
                     >
@@ -352,13 +417,14 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
                 </div>
               )}
 
-              {showSaveProfile && (
+              {isAdmin && showSaveProfile && !selectedProfileId && (
                 <div className="p-2.5 rounded bg-panel border border-theme flex flex-wrap items-center gap-2">
                   <input
                     type="text"
                     value={profileName}
                     onChange={(e) => setProfileName(e.target.value)}
                     placeholder={L('Profile name (e.g. Prod AWS ReadOnly)', 'Nome profilo (es. Prod AWS ReadOnly)')}
+                    aria-label={L('Profile name', 'Nome profilo')}
                     className="input-industrial flex-1 min-w-[180px] px-2.5 py-1 text-xs"
                   />
                   <button
@@ -376,9 +442,10 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
                   {(providerSpec?.fields || []).map((f) => (
                     <div key={f.key} className={f.multiline ? 'sm:col-span-2' : ''}>
-                      <label className="text-[10px] font-mono text-theme-muted block mb-1">{f.label}</label>
+                      <label htmlFor={`cred-${f.key}`} className="text-[10px] font-mono text-theme-muted block mb-1">{f.label}</label>
                       {f.multiline ? (
                         <textarea
+                          id={`cred-${f.key}`}
                           rows={3}
                           value={credentials[f.key] || ''}
                           onChange={(e) => setCredentials((prev) => ({ ...prev, [f.key]: e.target.value }))}
@@ -387,7 +454,9 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
                         />
                       ) : (
                         <input
+                          id={`cred-${f.key}`}
                           type={f.secret ? 'password' : 'text'}
+                          autoComplete={f.secret ? 'new-password' : 'off'}
                           value={credentials[f.key] || ''}
                           onChange={(e) => setCredentials((prev) => ({ ...prev, [f.key]: e.target.value }))}
                           placeholder={f.placeholder || ''}
@@ -403,10 +472,11 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
             {/* Scope, Compliance, Severities */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+                <label htmlFor="cloud-comp" className="text-[11px] font-semibold text-theme-secondary block mb-1">
                   {L('Compliance Framework', 'Framework Compliance')}
                 </label>
                 <select
+                  id="cloud-comp"
                   value={compliance}
                   onChange={(e) => setCompliance(e.target.value)}
                   className="input-industrial w-full px-2.5 py-1.5 text-xs"
@@ -421,10 +491,11 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
                 </select>
               </div>
               <div>
-                <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+                <label htmlFor="cloud-region" className="text-[11px] font-semibold text-theme-secondary block mb-1">
                   {L('Region (AWS / optional)', 'Region (AWS / opzionale)')}
                 </label>
                 <input
+                  id="cloud-region"
                   type="text"
                   value={region}
                   onChange={(e) => setRegion(e.target.value)}
@@ -435,10 +506,11 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
             </div>
 
             <div>
-              <label className="text-[11px] font-semibold text-theme-secondary block mb-1">
+              <label htmlFor="cloud-services" className="text-[11px] font-semibold text-theme-secondary block mb-1">
                 {L('Services Filter (comma-separated, blank = all)', 'Filtro Servizi (separati da virgola, vuoto = tutti)')}
               </label>
               <input
+                  id="cloud-services"
                 type="text"
                 value={servicesInput}
                 onChange={(e) => setServicesInput(e.target.value)}
@@ -471,14 +543,16 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
 
               <button
                 type="button"
-                disabled={launching}
+                disabled={launching || launchBlock !== null}
+                title={launchBlock || undefined}
                 onClick={handleLaunchAudit}
-                className="btn-primary px-4 py-2 text-xs font-bold flex items-center space-x-2"
+                className="disabled:opacity-50 btn-primary px-4 py-2 text-xs font-bold flex items-center space-x-2"
               >
                 {launching ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
                 <span>{launching ? L('Launching...', 'Avvio...') : L('Launch Cloud Audit', 'Avvia Cloud Audit')}</span>
               </button>
             </div>
+            {launchBlock && <p className="text-[11px] text-amber-400 text-right">{launchBlock}</p>}
           </div>
         </div>
 
@@ -516,12 +590,15 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-bold text-theme-primary truncate">{s.name}</span>
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-panel border border-theme text-theme-accent uppercase shrink-0 flex items-center space-x-1">
-                          <span>{s.status}</span>
-                          <ExternalLink className="w-2.5 h-2.5" />
+                        <span className="shrink-0 flex items-center gap-1">
+                          <ScanStatusPill scan={s} />
+                          <ExternalLink className="w-2.5 h-2.5 text-theme-muted" />
                         </span>
                       </div>
                       <div className="text-[11px] font-mono text-theme-muted truncate">{s.targets}</div>
+                      {s.status === 'failed' && s.current_task && (
+                        <div className="text-[11px] text-red-400 break-words">{s.current_task}</div>
+                      )}
                       {cp ? (
                         <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono pt-1">
                           <span className="px-1.5 py-0.5 rounded bg-emerald-950/40 border border-emerald-700/50 text-emerald-400">
@@ -534,7 +611,7 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
                             {cp.pass_rate.toFixed(1)}%
                           </span>
                         </div>
-                      ) : (
+                      ) : isActiveScan(s) && (
                         <div className="text-[10px] font-mono text-theme-muted">
                           {L('Progress:', 'Avanzamento:')} {s.progress}%
                         </div>
@@ -547,6 +624,16 @@ export const CloudSecurityView: React.FC<CloudSecurityViewProps> = ({
           </div>
         </div>
       </div>
+
+      <ConfirmModal
+        isOpen={profileToDelete !== null}
+        title={L('Delete Cloud Profile', 'Elimina Profilo Cloud')}
+        description={L(`The credentials saved in "${profileToDelete?.name || ''}" will be permanently deleted.`, `Le credenziali salvate in "${profileToDelete?.name || ''}" verranno eliminate definitivamente.`)}
+        confirmText={L('Delete Profile', 'Elimina Profilo')}
+        isLoading={deletingProfile}
+        onCancel={() => setProfileToDelete(null)}
+        onConfirm={confirmDeleteProfile}
+      />
     </div>
   );
 };

@@ -6,6 +6,8 @@ import sys
 import time
 import json
 import asyncio
+import threading
+import urllib.parse
 import platform
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
@@ -24,19 +26,26 @@ from backend.database import (
     update_organization, delete_organization, get_scans, get_scan_by_id,
     get_findings_for_scan, update_finding_status, get_dashboard_stats,
     get_user_by_username, update_user_password, set_user_pending_totp,
-    enable_user_totp, disable_user_totp,
+    enable_user_totp, disable_user_totp, consume_totp_step, upgrade_password_hash, record_user_login,
+    get_user_by_id, list_users, create_user, set_user_role, set_user_disabled, count_active_admins, delete_user,
+    add_audit_event, get_audit_log, insert_findings, severity_counts, compute_risk,
+    compare_scans, find_previous_scan, recover_interrupted_scans,
     create_agent, get_agents, get_agent_by_id, get_agent_by_token, delete_agent, update_agent_heartbeat,
-    rotate_agent_token, create_ai_report, get_ai_reports, get_ai_report_by_id, delete_ai_report,
+    rotate_agent_token, create_ai_report, get_ai_reports, delete_ai_report,
     REPORTS_DIR as DB_REPORTS_DIR
 )
 from backend.auth import (
-    hash_password, verify_password,
-    generate_totp_secret, get_otpauth_uri, generate_totp_code,
-    verify_totp_code, generate_qr_svg_data_uri,
-    create_session_token, verify_session_token,
-    check_login_rate_limit, record_login_failure, clear_login_failures,
-    revoke_session_token,
-    verify_totp, generate_qr_svg, create_token, decode_token
+    hash_password, verify_password, password_needs_rehash, burn_password_check,
+    generate_totp_secret, get_otpauth_uri, verify_totp_code, match_totp_step, generate_qr_svg_data_uri,
+    create_session_token, verify_session_token, revoke_session_token,
+    check_login_allowed, record_login_failure, record_login_success,
+    check_totp_allowed, record_totp_failure, clear_totp_failures,
+)
+from backend.crypto import SecretKeyError, seal_value
+from backend.notifier import NOTIFY_LEVELS, notify_scan_finished, send_webhook, validate_webhook_url
+from backend.security import (
+    BodySizeLimitMiddleware, apply_security_headers, client_ip, is_allowed, is_local_request,
+    public_scan, redact_url_credentials,
 )
 from backend.scanners.nmap_engine import detect_nmap, get_nse_catalog, install_nmap
 from backend.scanners.nuclei_engine import detect_nuclei, install_nuclei
@@ -58,6 +67,7 @@ from backend.scanners.prowler_engine import (
     detect_prowler,
     install_prowler,
     encrypt_cloud_credentials,
+    validate_cloud_credentials,
     decrypt_cloud_credentials,
     mask_cloud_credentials,
     start_cloud_scan_in_background,
@@ -89,26 +99,34 @@ from backend.scanners.engine_bootstrap import get_bootstrap_state, start_engine_
 from backend.scanners.deduplicator import consolidate_findings
 from backend.scanners.orchestrator import start_scan_in_background, stop_scan, store_ephemeral_scan_secrets
 from backend.scanners.nat_guard import check_targets_nat_loopback
+from backend.scanners.common import parse_targets
 from backend.probe_packager import build_windows_msi, build_linux_sh
 from backend.ai_engine import test_ai_connection, analyze_findings
 from backend.report_engine import generate_html_report
 from backend.export_engine import (
     export_scan_results_csv,
     export_scan_results_txt,
+    export_scan_results_json,
+    export_scan_results_sarif,
     generate_pdf_document,
     generate_docx_report,
 )
-from backend.scheduler import init_scheduler, shutdown_scheduler, reload_schedules, trigger_schedule_now
+from backend.scheduler import build_trigger, init_scheduler, shutdown_scheduler, reload_schedules, trigger_schedule_now
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = BASE_DIR / "frontend" / "dist"
-REPORTS_DIR = BASE_DIR / "reports"
+APP_VERSION = "1.1.0"
+MIN_PASSWORD_LENGTH = 12
+_DOCS_ENABLED = os.getenv("URIELSCAN_ENABLE_DOCS", "").strip().lower() in ("1", "true", "yes")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup
     init_db()
+    interrupted = recover_interrupted_scans()
+    if interrupted:
+        print(f"[STARTUP] {interrupted} scan(s) interrupted by the previous shutdown marked as failed.")
     init_scheduler()
     start_engine_bootstrap_background()
     yield
@@ -120,8 +138,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="UrielScan API",
     description="Backend ad alte prestazioni per Vulnerability Scanner di Rete e Web Purple Team",
-    version="1.0.0",
-    lifespan=lifespan
+    version=APP_VERSION,
+    lifespan=lifespan,
+    # The interactive API docs describe every endpoint: off unless asked for
+    docs_url="/docs" if _DOCS_ENABLED else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _DOCS_ENABLED else None,
 )
 
 _PUBLIC_API_PATHS = {
@@ -132,31 +154,57 @@ _PUBLIC_API_PATHS = {
 }
 
 
+# Allowed while the password chosen by somebody else (installer or administrator) is still in use
+_PASSWORD_CHANGE_PATHS = {"/api/auth/me", "/api/auth/change-password", "/api/auth/logout"}
+
+
+def _session_user(authorization: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Account behind a Bearer token, or None when the session is invalid, revoked or superseded."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    decoded = verify_session_token(authorization[7:].strip(), allow_temp=False)
+    user = get_user_by_username(str(decoded.get("sub") or "")) if decoded else None
+    if not user or user["disabled"] or int(decoded.get("tv") or 0) != user["token_version"]:
+        return None
+    return user
+
+
+def _is_audited(method: str, path: str) -> bool:
+    if path.startswith("/api/auth/"):
+        return False  # logged with more detail by the endpoints themselves
+    return method not in ("GET", "HEAD", "OPTIONS") or path.endswith(("/export", "/download")) or "/exports/" in path
+
+
 @app.middleware("http")
 async def enforce_api_auth_and_security_headers(request: Request, call_next):
     path = request.url.path
+    user: Optional[Dict[str, Any]] = None
+    denied: Optional[Response] = None
 
-    # Enforce authentication on all /api/* endpoints except explicit public/agent routes
-    if request.method != "OPTIONS" and path.startswith("/api/"):
-        if path not in _PUBLIC_API_PATHS and not path.startswith("/api/agent/"):
-            auth_hdr = request.headers.get("authorization", "")
-            if not auth_hdr.startswith("Bearer "):
-                return JSONResponse(status_code=401, content={"detail": "Authentication required."})
-            token = auth_hdr[7:].strip()
-            decoded = verify_session_token(token, allow_temp=False)
-            if not decoded:
-                return JSONResponse(status_code=401, content={"detail": "Invalid or expired session token."})
-            username = decoded.get("sub") or decoded.get("username")
-            if not username or not get_user_by_username(username):
-                return JSONResponse(status_code=401, content={"detail": "User account not found."})
+    # Authentication on every /api/* endpoint except public and probe routes (these check X-Agent-Token)
+    if request.method != "OPTIONS" and path.startswith("/api/") and not path.startswith("/api/agent/"):
+        user = _session_user(request.headers.get("authorization"))
+        if path not in _PUBLIC_API_PATHS:
+            if not user:
+                denied = JSONResponse(status_code=401, content={"detail": "Invalid or expired session."})
+            elif user["must_change_password"] and path not in _PASSWORD_CHANGE_PATHS:
+                denied = JSONResponse(status_code=403, content={"detail": "password_change_required"})
+            elif not is_allowed(user["role"], request.method, path):
+                denied = JSONResponse(status_code=403, content={
+                    "detail": "Il tuo ruolo non consente questa operazione. / Your role does not allow this operation."
+                })
+    request.state.user = user
 
-    response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    if path.startswith("/api/reports/") and path.endswith("/view") and response.headers.get("content-type", "").startswith("text/html"):
-        response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; img-src data:;"
+    response = denied or await call_next(request)
+    if user and _is_audited(request.method, path):
+        add_audit_event(f"{request.method} {path}", user["username"], client_ip(request), status=response.status_code)
+    apply_security_headers(request, response.headers, response.status_code)
     return response
+
+
+@app.exception_handler(SecretKeyError)
+async def secret_key_error_handler(request: Request, exc: SecretKeyError):
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 
 # Enable restricted CORS (registered after http middleware so CORS wraps outer layer cleanly)
@@ -176,6 +224,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(BodySizeLimitMiddleware)
 
 
 # ==========================================
@@ -183,12 +232,12 @@ app.add_middleware(
 # ==========================================
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., max_length=120)
+    password: str = Field(..., max_length=1024)
 
 class Verify2FARequest(BaseModel):
-    temp_token: str
-    code: str
+    temp_token: str = Field(..., max_length=2048)
+    code: str = Field(..., max_length=16)
 
 class Enable2FARequest(BaseModel):
     code: str
@@ -198,8 +247,22 @@ class Disable2FARequest(BaseModel):
     code: str
 
 class ChangePasswordRequest(BaseModel):
-    current_password: str
-    new_password: str
+    current_password: str = Field(..., max_length=1024)
+    new_password: str = Field(..., max_length=1024)
+
+class UserCreateModel(BaseModel):
+    username: str = Field(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9._@-]{1,63}$")
+    password: str = Field(..., max_length=1024)
+    role: str = Field("analyst", pattern="^(admin|analyst|viewer)$")
+
+class UserUpdateModel(BaseModel):
+    role: Optional[str] = Field(None, pattern="^(admin|analyst|viewer)$")
+    disabled: Optional[bool] = None
+    password: Optional[str] = Field(None, max_length=1024)
+    reset_2fa: Optional[bool] = None
+
+class WebhookTestModel(BaseModel):
+    url: Optional[str] = Field("", max_length=2000)
 
 class SettingsModel(BaseModel):
     scanner_company_name: Optional[str] = None
@@ -213,6 +276,9 @@ class SettingsModel(BaseModel):
     clear_ai_api_key: Optional[bool] = None
     ai_model: Optional[str] = None
     ai_base_url: Optional[str] = None
+    notify_webhook_url: Optional[str] = Field(None, max_length=2000)
+    clear_notify_webhook: Optional[bool] = None
+    notify_min_severity: Optional[str] = None
     # Frontend aliases
     company_name: Optional[str] = None
     contact_email: Optional[str] = None
@@ -296,6 +362,7 @@ class ProbeInstallerRequest(BaseModel):
     platform: str = Field(..., pattern="^(windows_msi|linux_sh)$")
     server_url: Optional[str] = None
     token: Optional[str] = None
+    rotate: bool = False
     insecure: bool = False
     interval: int = Field(5, ge=2, le=300)
 
@@ -371,6 +438,9 @@ class ProbeResultsModel(BaseModel):
     hosts: Optional[List[Dict[str, Any]]] = []
     logs: Optional[List[Dict[str, Any]]] = []
     findings: Optional[List[Dict[str, Any]]] = []
+    status: Optional[str] = Field(None, pattern="^(completed|failed)$")
+    error: Optional[str] = None
+    engine_status: Optional[Dict[str, Dict[str, Any]]] = None
     hosts_json: Optional[Any] = None
     logs_json: Optional[Any] = None
     summary: Optional[Dict[str, Any]] = None
@@ -417,6 +487,7 @@ class ScheduleCreateModel(BaseModel):
     cron_expr: Optional[str] = None
     time_of_day: Optional[str] = "02:00"
     day_of_week: Optional[str | int] = "MON"
+    day_of_month: Optional[int] = Field(1, ge=1, le=28)
     scan_config: Optional[Dict[str, Any]] = {}
     enabled: Optional[bool] = True
 
@@ -429,37 +500,115 @@ class ScheduleUpdateModel(BaseModel):
     cron_expr: Optional[str] = None
     time_of_day: Optional[str] = None
     day_of_week: Optional[str | int] = None
+    day_of_month: Optional[int] = Field(None, ge=1, le=28)
     scan_config: Optional[Dict[str, Any]] = None
     enabled: Optional[bool] = None
 
 
-def _parse_int_id(val: Any, default: int = 1) -> int:
-    if isinstance(val, int):
+def _parse_int_id(val: Any) -> int:
+    """Accept 12, "12" or a prefixed id such as "scan-12". Anything else is refused: guessing would hit another record."""
+    if isinstance(val, int) and not isinstance(val, bool) and 0 <= val < 2**63:
         return val
-    if isinstance(val, str):
-        digits = "".join(ch for ch in val if ch.isdigit())
-        if digits:
-            return int(digits)
-    return default
+    match = re.fullmatch(r"(?:[A-Za-z]+[-_])?([0-9]{1,18})", str(val).strip()) if isinstance(val, str) else None
+    if not match:
+        raise HTTPException(status_code=422, detail="Identificativo non valido. / Invalid identifier.")
+    return int(match[1])
+
+
+def _parse_optional_id(val: Any) -> Optional[int]:
+    """Filters: empty or "ALL" means no filter."""
+    if val is None or str(val).strip() == "" or str(val).strip().upper() == "ALL":
+        return None
+    return _parse_int_id(val)
+
+
+def _require_organization(org_id: Any, status: int = 404) -> Dict[str, Any]:
+    org = get_organization_by_id(_parse_int_id(org_id))
+    if not org:
+        raise HTTPException(status_code=status, detail="Organizzazione non trovata. / Organization not found.")
+    return org
+
+
+def _delete_scan_artifacts(where: str = "1=1", params: tuple = ()) -> None:
+    """Remove from disk the reports and identity exports of the scans about to be deleted."""
+    conn = get_db_connection()
+    scan_ids = [r["id"] for r in conn.execute(f"SELECT id FROM scans WHERE {where};", params).fetchall()]
+    paths = [
+        r["file_path"] for r in
+        conn.execute(f"SELECT file_path FROM reports WHERE scan_id IN (SELECT id FROM scans WHERE {where});", params).fetchall()
+    ]
+    conn.close()
+    reports_root = DB_REPORTS_DIR.resolve()
+    targets = [Path(p) for p in paths if p and Path(p).resolve().is_relative_to(reports_root)]
+    for sid in scan_ids:
+        targets += INTERNAL_EXPORTS_DIR.glob(f"scan_{sid}.zip")
+        targets += INTERNAL_EXPORTS_DIR.glob(f"scan_{sid}_*.zip")
+    for path in targets:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"[CLEANUP] {path.name}: {exc}")
+
+
+_INVENTORY_LOCK = threading.Lock()
+_INVENTORY: Dict[str, Any] = {"at": 0.0, "engines": {}}
+_INVENTORY_TTL_SEC = 60
+
+
+def _engine_inventory() -> Dict[str, Any]:
+    """Detecting engines runs external programs: do it in a thread, one caller at a time, and remember the answer."""
+    with _INVENTORY_LOCK:
+        if time.monotonic() - _INVENTORY["at"] > _INVENTORY_TTL_SEC or not _INVENTORY["engines"]:
+            _INVENTORY["engines"] = {
+                "nmap": detect_nmap(),
+                "nuclei": detect_nuclei(),
+                "zap": detect_zap(),
+                "subfinder": detect_subfinder(),
+                "httpx": detect_httpx(),
+                "feroxbuster": detect_feroxbuster(),
+                "subzy": detect_subzy(),
+                "prowler": detect_prowler(),
+            }
+            _INVENTORY["at"] = time.monotonic()
+        return {**_INVENTORY["engines"], "tor": detect_tor()}
+
+
+def _forget_inventory() -> None:
+    _INVENTORY["at"] = 0.0
+    _INVENTORY["engines"] = {}
+
+
+async def _install_and_refresh(installer: Any) -> Any:
+    try:
+        return await installer()
+    finally:
+        _forget_inventory()
 
 
 # ==========================================
 # 1. SYSTEM & TOOL DISCOVERY ENDPOINTS
 # ==========================================
 
-@app.get("/api/system/status")
-async def get_system_status():
-    nmap_info = detect_nmap()
-    nuclei_info = detect_nuclei()
-    zap_info = detect_zap()
-    tor_info = detect_tor()
-    subfinder_info = detect_subfinder()
-    httpx_info = detect_httpx()
-    feroxbuster_info = detect_feroxbuster()
-    subzy_info = detect_subzy()
+def _default_password_active() -> bool:
+    user = get_user_by_username("admin")
+    return bool(user and user["must_change_password"] and verify_password("admin", user["salt"], user["password_hash"]))
 
+
+@app.get("/api/system/status")
+async def get_system_status(request: Request):
+    if not request.state.user:
+        # Anonymous callers learn that the service is up, nothing else
+        hint = is_local_request(request) and await asyncio.to_thread(_default_password_active)
+        return {"status": "healthy", "setup_hint": hint}
+
+    bootstrap = get_bootstrap_state()
+    if bootstrap.get("running"):
+        _forget_inventory()
+    inventory = await asyncio.to_thread(_engine_inventory)
     return {
         "status": "healthy",
+        "version": APP_VERSION,
+        "setup_hint": False,
         "system": {
             "os": platform.system(),
             "os_release": platform.release(),
@@ -469,67 +618,59 @@ async def get_system_status():
         "engines": {
             "native": {
                 "installed": True,
-                "version": "1.0.0",
+                "version": APP_VERSION,
                 "features": ["TCP Port Scan", "Banner Grab", "SSL/TLS Inspection", "Web Security Headers", "CORS Misconfig", "Sensitive Endpoints Discovery"]
             },
-            "nmap": nmap_info,
-            "nuclei": nuclei_info,
-            "zap": zap_info,
-            "tor": tor_info,
-            "subfinder": subfinder_info,
-            "httpx": httpx_info,
-            "feroxbuster": feroxbuster_info,
-            "subzy": subzy_info,
-            "prowler": detect_prowler(),
+            **inventory,
         },
-        "bootstrap": get_bootstrap_state(),
+        "bootstrap": bootstrap,
     }
 
 
 @app.post("/api/system/install-nmap")
 async def install_nmap_endpoint():
-    return await install_nmap()
+    return await _install_and_refresh(install_nmap)
 
 
 @app.post("/api/system/install-nuclei")
 async def install_nuclei_endpoint():
-    return await install_nuclei()
+    return await _install_and_refresh(install_nuclei)
 
 
 @app.post("/api/system/install-zap")
 async def install_zap_endpoint():
-    return await install_zap()
+    return await _install_and_refresh(install_zap)
 
 
 @app.post("/api/system/install-subfinder")
 async def install_subfinder_endpoint():
-    return await install_subfinder()
+    return await _install_and_refresh(install_subfinder)
 
 
 @app.post("/api/system/install-httpx")
 async def install_httpx_endpoint():
-    return await install_httpx()
+    return await _install_and_refresh(install_httpx)
 
 
 @app.post("/api/system/install-feroxbuster")
 async def install_feroxbuster_endpoint():
-    return await install_feroxbuster()
+    return await _install_and_refresh(install_feroxbuster)
 
 
 @app.post("/api/system/install-subzy")
 async def install_subzy_endpoint():
-    return await install_subzy()
+    return await _install_and_refresh(install_subzy)
 
 
 @app.post("/api/system/install-prowler")
 async def install_prowler_endpoint():
-    return await install_prowler()
+    return await _install_and_refresh(install_prowler)
 
 
 @app.get("/api/cloud/catalog")
 async def get_cloud_catalog_endpoint():
     return {
-        "engine": detect_prowler(),
+        "engine": await asyncio.to_thread(detect_prowler),
         "providers": CLOUD_PROVIDERS,
         "compliances": COMPLIANCE_FRAMEWORKS,
     }
@@ -538,8 +679,8 @@ async def get_cloud_catalog_endpoint():
 @app.get("/api/cloud/profiles")
 async def list_cloud_profiles_endpoint(org_id: Optional[str] = Query(None)):
     conn = get_db_connection()
-    if org_id is not None and str(org_id).strip() != "":
-        oid = _parse_int_id(org_id)
+    oid = _parse_optional_id(org_id)
+    if oid is not None:
         rows = conn.execute(
             """
             SELECT cp.*, o.name AS org_name
@@ -580,14 +721,16 @@ async def list_cloud_profiles_endpoint(org_id: Optional[str] = Query(None)):
 
 @app.post("/api/cloud/profiles", status_code=201)
 async def create_cloud_profile_endpoint(payload: CloudProfileCreateModel):
-    oid = _parse_int_id(payload.org_id)
-    org = get_organization_by_id(oid)
-    if not org:
-        raise HTTPException(status_code=404, detail="Organizzazione non trovata.")
+    org = _require_organization(payload.org_id)
+    oid = org["id"]
     prov = payload.provider.strip().lower()
     if prov not in CLOUD_PROVIDERS:
         raise HTTPException(status_code=400, detail="Provider Cloud non supportato.")
     clean_creds = {str(k): str(v) for k, v in (payload.credentials or {}).items() if v is not None and str(v).strip() != ""}
+    try:
+        validate_cloud_credentials(prov, clean_creds)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)[:300])
     enc = encrypt_cloud_credentials(clean_creds)
     now_iso = datetime.now(timezone.utc).isoformat()
     conn = get_db_connection()
@@ -628,10 +771,8 @@ async def delete_cloud_profile_endpoint(profile_id: str):
 
 @app.post("/api/cloud/scans", status_code=201)
 async def create_cloud_scan_endpoint(payload: CloudScanCreateModel):
-    oid = _parse_int_id(payload.org_id)
-    org = get_organization_by_id(oid)
-    if not org:
-        raise HTTPException(status_code=404, detail="Organizzazione non trovata.")
+    org = _require_organization(payload.org_id)
+    oid = org["id"]
     prov = payload.provider.strip().lower()
     if prov not in CLOUD_PROVIDERS:
         raise HTTPException(status_code=400, detail="Provider Cloud non supportato.")
@@ -688,13 +829,13 @@ async def create_cloud_scan_endpoint(payload: CloudScanCreateModel):
             "severities": payload.severities or [],
         },
     )
-    return get_scan_by_id(scan_id)
+    return public_scan(get_scan_by_id(scan_id))
 
 
 @app.get("/api/internal/catalog")
 async def get_internal_catalog_endpoint():
     return {
-        "tools": detect_internal_tools(),
+        "tools": await asyncio.to_thread(detect_internal_tools),
         "netexec_protocols": NETEXEC_PROTOCOLS,
         "netexec_checks": NETEXEC_CHECKS,
     }
@@ -702,7 +843,7 @@ async def get_internal_catalog_endpoint():
 
 @app.get("/api/internal/interfaces")
 async def get_internal_interfaces_endpoint():
-    return {"interfaces": list_network_interfaces()}
+    return {"interfaces": await asyncio.to_thread(list_network_interfaces)}
 
 
 @app.get("/api/internal/responder/status")
@@ -713,7 +854,8 @@ async def get_responder_status_endpoint():
 @app.post("/api/internal/responder/start")
 async def start_responder_endpoint(payload: ResponderStartModel):
     try:
-        return start_responder_session(
+        return await asyncio.to_thread(
+            start_responder_session,
             mode=payload.mode,
             active_authorized=payload.active_authorized,
             interface=payload.interface,
@@ -727,7 +869,7 @@ async def start_responder_endpoint(payload: ResponderStartModel):
 
 @app.post("/api/internal/responder/stop")
 async def stop_responder_endpoint():
-    return stop_responder_session()
+    return await asyncio.to_thread(stop_responder_session)
 
 
 @app.post("/api/internal/install/{tool_name}")
@@ -739,10 +881,8 @@ async def install_internal_tool_endpoint(tool_name: str):
 
 @app.post("/api/internal/scans", status_code=201)
 async def create_internal_ad_scan_endpoint(payload: InternalADScanCreateModel):
-    oid = _parse_int_id(payload.org_id)
-    org = get_organization_by_id(oid)
-    if not org:
-        raise HTTPException(status_code=404, detail="Organizzazione non trovata.")
+    org = _require_organization(payload.org_id)
+    oid = org["id"]
 
     if payload.enable_responder and payload.responder_mode.strip().lower() == "active" and not payload.responder_active_authorized:
         raise HTTPException(
@@ -791,7 +931,7 @@ async def create_internal_ad_scan_endpoint(payload: InternalADScanCreateModel):
     conn.close()
 
     start_internal_ad_scan_in_background(scan_id, payload.model_dump())
-    return get_scan_by_id(scan_id)
+    return public_scan(get_scan_by_id(scan_id))
 
 
 @app.post("/api/internal/analyze-upload", status_code=201)
@@ -801,46 +941,42 @@ async def analyze_internal_identity_upload_endpoint(
     kind: str = Form("auto"),
     file: UploadFile = File(...),
 ):
-    oid = _parse_int_id(org_id)
-    org = get_organization_by_id(oid)
-    if not org:
-        raise HTTPException(status_code=404, detail="Organizzazione non trovata.")
+    org = _require_organization(org_id)
+    oid = org["id"]
 
-    raw_bytes = await file.read()
+    raw_bytes = await file.read(50 * 1024 * 1024 + 1)
     if not raw_bytes or len(raw_bytes) > 50 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="File vuoto o superiore al limite di 50 MB.")
 
-    fname = file.filename or "upload.json"
+    fname = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(file.filename or "upload.json").name)[-120:] or "upload.json"
     detected_kind = (kind or "auto").strip().lower()
     if detected_kind == "auto":
         detected_kind = "azurehound" if ("azurehound" in fname.lower() or b"AZTenant" in raw_bytes[:5000] or b"AZRoleAssignment" in raw_bytes[:5000]) else "bloodhound"
 
+    if detected_kind not in ("azurehound", "bloodhound"):
+        raise HTTPException(status_code=400, detail="Tipo di file non supportato. / Unsupported file kind.")
+    analyzer = analyze_azurehound_json if detected_kind == "azurehound" else analyze_bloodhound_archive
+    try:
+        graph_summary, findings = await asyncio.to_thread(analyzer, raw_bytes, fname)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"File non leggibile / Unreadable file: {str(exc)[:200] or type(exc).__name__}")
+    internal_summary: Dict[str, Any] = {detected_kind: graph_summary, "export_available": True}
+    eng_tag = [detected_kind]
     if detected_kind == "azurehound":
-        entra_sum, findings = analyze_azurehound_json(raw_bytes, fname)
-        internal_summary: Dict[str, Any] = {"azurehound": entra_sum, "export_available": True}
-        eng_tag = ["azurehound"]
-        target_lbl = f"Entra ID ({entra_sum.get('tenant', 'Upload')})"
+        target_lbl = f"Entra ID ({graph_summary.get('tenant', 'Upload')})"
     else:
-        ad_sum, findings = analyze_bloodhound_archive(raw_bytes, fname)
-        internal_summary = {"bloodhound": ad_sum, "export_available": True}
-        eng_tag = ["bloodhound"]
-        target_lbl = f"AD ({ad_sum.get('domain', 'Upload')})"
+        target_lbl = f"AD ({graph_summary.get('domain', 'Upload')})"
 
-    crit = sum(1 for f in findings if f["severity"] == "critical")
-    high = sum(1 for f in findings if f["severity"] == "high")
-    med = sum(1 for f in findings if f["severity"] == "medium")
-    low = sum(1 for f in findings if f["severity"] == "low")
-    info = sum(1 for f in findings if f["severity"] == "info")
-    risk_score = min(100, int((crit * 25) + (high * 15) + (med * 5) + (low * 2)))
-    risk_label = "CRITICO" if risk_score >= 75 else ("ALTO" if risk_score >= 50 else ("MEDIO" if risk_score >= 25 else "BASSO"))
+    counts = severity_counts(findings)
     now_iso = datetime.now(timezone.utc).isoformat()
 
     summary = {
         "total_hosts": 1, "up_hosts": 1, "total_ports": 0,
         "total_findings": len(findings),
-        "critical": crit, "high": high, "medium": med, "low": low, "info": info,
-        "risk_score": risk_score, "risk_label": risk_label,
+        **counts,
+        **compute_risk(counts),
         "engines_used": eng_tag,
+        "engine_status": {detected_kind: {"status": "ok", "reason": "", "findings": len(findings)}},
         "internal_ad": internal_summary,
     }
     conn = get_db_connection()
@@ -853,25 +989,7 @@ async def analyze_internal_identity_upload_endpoint(
             (oid, name.strip(), target_lbl, json.dumps(eng_tag), json.dumps({"upload_kind": detected_kind, "filename": fname}), now_iso, now_iso, json.dumps(summary)),
         )
         scan_id = cur.lastrowid
-        for f in findings:
-            conn.execute(
-                """
-                INSERT INTO findings (
-                    scan_id, org_id, host, port, protocol, service,
-                    title, severity, cvss, cve_ids, cwe_id, source_engine,
-                    description, evidence, remediation, mitre_tactic, mitre_technique,
-                    ai_insight, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, '', 'open', ?);
-                """,
-                (
-                    scan_id, oid, f.get("host", ""), int(f.get("port") or 0),
-                    f.get("protocol", "tcp"), f.get("service", ""), f.get("title", ""),
-                    f.get("severity", "info"), float(f.get("cvss") or 0.0), f.get("cwe_id", ""),
-                    f.get("source_engine", detected_kind), f.get("description", ""),
-                    f.get("evidence", ""), f.get("remediation", ""),
-                    f.get("mitre_tactic", "Privilege Escalation"), f.get("mitre_technique", ""), now_iso,
-                ),
-            )
+        insert_findings(conn, scan_id, oid, findings, detected_kind)
     conn.close()
 
     INTERNAL_EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -883,20 +1001,16 @@ async def analyze_internal_identity_upload_endpoint(
         with zipfile.ZipFile(export_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(fname, raw_bytes)
 
-    return get_scan_by_id(scan_id)
+    return public_scan(get_scan_by_id(scan_id))
 
 
 @app.get("/api/internal/exports/{scan_id}")
 async def download_internal_export_endpoint(scan_id: str):
     sid = _parse_int_id(scan_id)
-    zpath = INTERNAL_EXPORTS_DIR / f"scan_{sid}.zip"
-    if not zpath.is_file():
+    zpath = next(iter(sorted([*INTERNAL_EXPORTS_DIR.glob(f"scan_{sid}.zip"), *INTERNAL_EXPORTS_DIR.glob(f"scan_{sid}_*.zip")])), None)
+    if not zpath:
         raise HTTPException(status_code=404, detail="Archivio export BloodHound/AzureHound non trovato per questa scansione.")
-    return Response(
-        content=zpath.read_bytes(),
-        media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="urielscan_ad_scan_{sid}.zip"'},
-    )
+    return FileResponse(zpath, media_type="application/zip", filename=f"urielscan_ad_{zpath.name}")
 
 
 @app.get("/api/wordlists")
@@ -909,9 +1023,9 @@ async def upload_wordlist_endpoint(
     category: str = Form(...),
     file: UploadFile = File(...),
 ):
-    content = await file.read()
+    content = await file.read(64 * 1024 * 1024)
     try:
-        saved = save_custom_wordlist(category, file.filename or "custom.txt", content)
+        saved = await asyncio.to_thread(save_custom_wordlist, category, file.filename or "custom.txt", content)
         return {"success": True, "wordlist": saved}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -930,7 +1044,7 @@ async def delete_wordlist_endpoint(category: str, filename: str):
 
 @app.post("/api/system/install-tor")
 async def install_tor_endpoint():
-    return await install_tor()
+    return await _install_and_refresh(install_tor)
 
 
 @app.post("/api/system/tor/start")
@@ -939,13 +1053,13 @@ async def start_tor_endpoint():
     if not res.get("ok"):
         raise HTTPException(status_code=500, detail=res.get("error", "Tor startup failed."))
     exit_info = await get_proxy_exit_ip(res["proxy_url"], timeout=15.0)
-    return {**res, **exit_info, "tor": detect_tor()}
+    return {**res, **exit_info, "tor": await asyncio.to_thread(detect_tor)}
 
 
 @app.post("/api/system/tor/stop")
 async def stop_tor_endpoint():
     res = await stop_tor_daemon()
-    return {**res, "tor": detect_tor()}
+    return {**res, "tor": await asyncio.to_thread(detect_tor)}
 
 
 @app.post("/api/system/tor/new-identity")
@@ -957,7 +1071,7 @@ async def tor_new_identity_endpoint():
     if not rot.get("ok"):
         raise HTTPException(status_code=500, detail=rot.get("error", "Circuit rotation failed."))
     exit_info = await get_proxy_exit_ip(res["proxy_url"], timeout=18.0)
-    return {**rot, **exit_info, "tor": detect_tor()}
+    return {**rot, **exit_info, "tor": await asyncio.to_thread(detect_tor)}
 
 
 @app.post("/api/system/proxy/test")
@@ -982,18 +1096,20 @@ async def reset_all_data(include_organizations: bool = Query(False)):
     from backend.scanners.orchestrator import STOP_FLAGS, stop_scan
     for sid in list(STOP_FLAGS.keys()):
         stop_scan(sid)
+    await asyncio.to_thread(_delete_scan_artifacts)
     conn = get_db_connection()
     with conn:
         conn.execute("DELETE FROM findings;")
         conn.execute("DELETE FROM reports;")
         conn.execute("DELETE FROM ai_reports;")
-        conn.execute("DELETE FROM schedules;")
         conn.execute("DELETE FROM scans;")
         if include_organizations:
-            conn.execute("DELETE FROM organizations;")
+            for table in ("schedules", "cloud_profiles", "agents", "organizations"):
+                conn.execute(f"DELETE FROM {table};")
         # Ensure db_initialized stays marked so restart doesn't reseed
         conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('db_initialized', '1');")
     conn.close()
+    reload_schedules()
     return {"success": True, "message": "Dati eliminati con successo.", "scans": 0, "findings": 0}
 
 
@@ -1007,93 +1123,129 @@ async def seed_demo_endpoint():
 # AUTH & 2FA TOTP ENDPOINTS
 # ==========================================
 
-def _get_current_user_from_header(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Autenticazione richiesta.")
-    token = authorization[7:].strip()
-    decoded = verify_session_token(token, allow_temp=False)
-    if not decoded:
-        raise HTTPException(status_code=401, detail="Token di sessione non valido o scaduto.")
-    username = decoded.get("sub") or decoded.get("username")
-    if not username:
-        raise HTTPException(status_code=401, detail="Token di sessione privo di utente.")
+def _user_payload(user: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "id": user["id"],
+        "username": user["username"],
+        "role": user["role"],
+        "totp_enabled": bool(user["totp_enabled"]),
+        "must_change_password": bool(user["must_change_password"]),
+    }
+
+
+def _new_session(username: str) -> Dict[str, Any]:
     user = get_user_by_username(username)
-    if not user:
-        raise HTTPException(status_code=401, detail="Utente non autenticato o inesistente.")
-    return user
+    return {
+        "token": create_session_token(user["username"], user["role"], token_version=user["token_version"]),
+        "user": _user_payload(user),
+    }
+
+
+def _too_many_attempts(retry_after: int) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail=f"Troppi tentativi falliti. Riprova tra {retry_after} secondi. / Too many failed attempts. Retry in {retry_after} seconds.",
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+def _check_new_password(password: str, username: str, current: str = "") -> None:
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(status_code=400, detail=(
+            f"La password deve contenere almeno {MIN_PASSWORD_LENGTH} caratteri. / "
+            f"The password must be at least {MIN_PASSWORD_LENGTH} characters long."
+        ))
+    if password == current or password.lower() == username.lower() or len(set(password)) < 5:
+        raise HTTPException(status_code=400, detail="Scegli una password diversa e meno prevedibile. / Choose a different, less predictable password.")
+
+
+async def _verify_user_password(user: Dict[str, Any], password: str) -> bool:
+    return await asyncio.to_thread(verify_password, password, user["salt"], user["password_hash"])
+
+
+async def _confirm_own_password(request: Request, user: Dict[str, Any], password: str) -> None:
+    """Password re-check inside a session, with the same limits as the login page."""
+    ip = client_ip(request)
+    allowed, retry_after = check_login_allowed(ip, user["username"])
+    if not allowed:
+        raise _too_many_attempts(retry_after)
+    if not await _verify_user_password(user, password):
+        record_login_failure(ip, user["username"])
+        raise HTTPException(status_code=401, detail="Password attuale errata. / Wrong current password.")
 
 
 @app.post("/api/auth/login")
 async def auth_login(req: LoginRequest, request: Request):
-    client_ip = request.client.host if request.client else "unknown"
-    rate_key = f"{client_ip}:{req.username}"
-    allowed, retry_after = check_login_rate_limit(rate_key)
+    ip = client_ip(request)
+    allowed, retry_after = check_login_allowed(ip, req.username)
     if not allowed:
-        raise HTTPException(
-            status_code=429,
-            detail=f"Troppi tentativi falliti. Riprova tra {retry_after} secondi."
-        )
+        raise _too_many_attempts(retry_after)
 
     user = get_user_by_username(req.username)
-    if not user or not verify_password(req.password, user["salt"], user["password_hash"]):
-        record_login_failure(rate_key)
-        raise HTTPException(status_code=401, detail="Credenziali non valide.")
+    if user and not user["disabled"]:
+        valid = await _verify_user_password(user, req.password)
+    else:
+        await asyncio.to_thread(burn_password_check, req.password)
+        valid = False
+    if not valid:
+        record_login_failure(ip, req.username)
+        add_audit_event("login_failed", req.username, ip, status=401)
+        raise HTTPException(status_code=401, detail="Credenziali non valide. / Invalid credentials.")
 
-    clear_login_failures(rate_key)
+    if user["must_change_password"] and req.password == "admin" and not is_local_request(request):
+        # Everybody knows the factory password: from the network it opens nothing
+        add_audit_event("login_default_password_refused", req.username, ip, status=403)
+        raise HTTPException(status_code=403, detail=(
+            "La password predefinita funziona solo dal server stesso. Aprire http://127.0.0.1:8000 sul server, oppure "
+            "eseguire lì: python -m backend.manage set-password admin / The default password only works on the server "
+            "itself. Open http://127.0.0.1:8000 there, or run: python -m backend.manage set-password admin"
+        ))
+
+    if password_needs_rehash(user["password_hash"]):
+        upgrade_password_hash(user["username"], *await asyncio.to_thread(hash_password, req.password))
 
     if user["totp_enabled"]:
-        temp_token = create_session_token(user["username"], user["role"], expires_in_seconds=600, is_temp=True)
+        # The failure counter is cleared only once the second factor is right too
         return {
             "requires_2fa": True,
-            "temp_token": temp_token,
-            "username": user["username"],
-            "message": "Codice 2FA TOTP richiesto."
+            "temp_token": create_session_token(
+                user["username"], user["role"], expires_in_seconds=600, is_temp=True, token_version=user["token_version"]
+            ),
         }
 
-    token = create_session_token(user["username"], user["role"], expires_in_seconds=86400, is_temp=False)
-    return {
-        "requires_2fa": False,
-        "token": token,
-        "user": {
-            "id": user["id"],
-            "username": user["username"],
-            "role": user["role"],
-            "totp_enabled": False,
-            "must_change_password": bool(user.get("must_change_password", 0)),
-        }
-    }
+    record_login_success(ip, user["username"])
+    record_user_login(user["username"])
+    add_audit_event("login", user["username"], ip, status=200)
+    return {"requires_2fa": False, **_new_session(user["username"])}
 
 
 @app.post("/api/auth/verify-2fa")
-async def auth_verify_2fa(req: Verify2FARequest):
+async def auth_verify_2fa(req: Verify2FARequest, request: Request):
+    ip = client_ip(request)
     decoded = verify_session_token(req.temp_token, allow_temp=True)
-    if not decoded or not decoded.get("temp"):
-        raise HTTPException(status_code=401, detail="Token 2FA temporaneo non valido o scaduto.")
+    user = get_user_by_username(str(decoded.get("sub") or "")) if decoded and decoded.get("temp") else None
+    if not user or user["disabled"] or int(decoded.get("tv") or 0) != user["token_version"]:
+        raise HTTPException(status_code=401, detail="Token 2FA temporaneo non valido o scaduto. / Invalid or expired 2FA token.")
+    username = user["username"]
 
-    username = decoded.get("sub") or decoded.get("username")
-    if not username:
-        raise HTTPException(status_code=401, detail="Token 2FA non valido.")
+    allowed, retry_after = check_totp_allowed(username)
+    if not allowed:
+        revoke_session_token(req.temp_token)
+        raise _too_many_attempts(retry_after)
 
-    user = get_user_by_username(username)
-    if not user:
-        raise HTTPException(status_code=404, detail="Utente non trovato.")
+    step = match_totp_step(user["totp_secret"], req.code)
+    # A code is valid once: seen over a shoulder or intercepted, it cannot be replayed
+    if step is None or not consume_totp_step(username, step):
+        record_totp_failure(username)
+        add_audit_event("2fa_failed", username, ip, status=401)
+        raise HTTPException(status_code=401, detail="Codice TOTP non valido o già usato. / Invalid or already used TOTP code.")
 
-    secret = user.get("totp_secret", "")
-    if not secret or not verify_totp_code(secret, req.code):
-        raise HTTPException(status_code=401, detail="Codice TOTP non valido. Verifica l'ora del dispositivo.")
-
+    clear_totp_failures(username)
     revoke_session_token(req.temp_token)
-    token = create_session_token(user["username"], user["role"], expires_in_seconds=86400, is_temp=False)
-    return {
-        "token": token,
-        "user": {
-            "id": user["id"],
-            "username": user["username"],
-            "role": user["role"],
-            "totp_enabled": True,
-            "must_change_password": bool(user.get("must_change_password", 0)),
-        }
-    }
+    record_login_success(ip, username)
+    record_user_login(username)
+    add_audit_event("login", username, ip, "2FA", 200)
+    return _new_session(username)
 
 
 @app.post("/api/auth/logout")
@@ -1104,67 +1256,56 @@ async def auth_logout(authorization: Optional[str] = Header(None)):
 
 
 @app.get("/api/auth/me")
-async def auth_me(authorization: Optional[str] = Header(None)):
-    user = _get_current_user_from_header(authorization)
-    return {
-        "username": user["username"],
-        "role": user.get("role", "admin"),
-        "totp_enabled": bool(user["totp_enabled"]),
-        "must_change_password": bool(user.get("must_change_password", 0)),
-        "user": {
-            "id": user["id"],
-            "username": user["username"],
-            "role": user.get("role", "admin"),
-            "totp_enabled": bool(user["totp_enabled"]),
-            "must_change_password": bool(user.get("must_change_password", 0)),
-        }
-    }
+async def auth_me(request: Request):
+    payload = _user_payload(request.state.user)
+    return {**payload, "user": payload}
 
 
 @app.post("/api/auth/2fa/setup")
-async def auth_2fa_setup(authorization: Optional[str] = Header(None)):
-    user = _get_current_user_from_header(authorization)
+async def auth_2fa_setup(request: Request):
+    user = request.state.user
+    if user["totp_enabled"]:
+        raise HTTPException(status_code=409, detail="2FA già attiva: disattivarla prima di configurarla di nuovo. / 2FA is already enabled: disable it first.")
     secret = generate_totp_secret()
-    username = user["username"]
-    otpauth_uri = get_otpauth_uri(username, secret, issuer="UrielScan")
-    qr_svg = generate_qr_svg_data_uri(otpauth_uri)
-
-    set_user_pending_totp(username, secret)
-
-    return {
-        "secret": secret,
-        "otpauth_uri": otpauth_uri,
-        "qr_svg": qr_svg
-    }
+    otpauth_uri = get_otpauth_uri(user["username"], secret, issuer="UrielScan")
+    set_user_pending_totp(user["username"], secret)
+    return {"secret": secret, "otpauth_uri": otpauth_uri, "qr_svg": generate_qr_svg_data_uri(otpauth_uri)}
 
 
 @app.post("/api/auth/2fa/enable")
-async def auth_2fa_enable(req: Enable2FARequest, authorization: Optional[str] = Header(None)):
-    user = _get_current_user_from_header(authorization)
-    secret = user.get("totp_pending_secret") or user.get("totp_secret", "")
+async def auth_2fa_enable(req: Enable2FARequest, request: Request):
+    user = request.state.user
+    if user["totp_enabled"]:
+        raise HTTPException(status_code=409, detail="2FA già attiva. / 2FA is already enabled.")
+    secret = user["totp_pending_secret"]
     if not secret or not verify_totp_code(secret, req.code):
-        raise HTTPException(status_code=400, detail="Codice OTP non valido. Verifica l'ora del dispositivo.")
+        raise HTTPException(status_code=400, detail="Codice OTP non valido. Verifica l'ora del dispositivo. / Invalid OTP code. Check the device clock.")
 
     enable_user_totp(user["username"], secret)
-
+    add_audit_event("2fa_enabled", user["username"], client_ip(request), status=200)
     return {
         "success": True,
         "totp_enabled": True,
+        "token": _new_session(user["username"])["token"],
         "message": "Autenticazione a due fattori (2FA TOTP) attivata con successo."
     }
 
 
 @app.post("/api/auth/2fa/disable")
-async def auth_2fa_disable(req: Disable2FARequest, authorization: Optional[str] = Header(None)):
-    user = _get_current_user_from_header(authorization)
-    if not verify_password(req.password, user["salt"], user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Password errata.")
-    secret = user.get("totp_secret", "")
-    if user.get("totp_enabled") and (not secret or not verify_totp_code(secret, req.code)):
-        raise HTTPException(status_code=401, detail="Codice TOTP non valido.")
+async def auth_2fa_disable(req: Disable2FARequest, request: Request):
+    user = request.state.user
+    username = user["username"]
+    await _confirm_own_password(request, user, req.password)
+    if user["totp_enabled"]:
+        allowed, retry_after = check_totp_allowed(username)
+        if not allowed:
+            raise _too_many_attempts(retry_after)
+        if not verify_totp_code(user["totp_secret"], req.code):
+            record_totp_failure(username)
+            raise HTTPException(status_code=401, detail="Codice TOTP non valido. / Invalid TOTP code.")
 
-    disable_user_totp(user["username"])
-
+    disable_user_totp(username)
+    add_audit_event("2fa_disabled", username, client_ip(request), status=200)
     return {
         "success": True,
         "totp_enabled": False,
@@ -1173,17 +1314,74 @@ async def auth_2fa_disable(req: Disable2FARequest, authorization: Optional[str] 
 
 
 @app.post("/api/auth/change-password")
-async def auth_change_password(req: ChangePasswordRequest, authorization: Optional[str] = Header(None)):
-    user = _get_current_user_from_header(authorization)
-    if not verify_password(req.current_password, user["salt"], user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Password attuale errata.")
-    if len(req.new_password.strip()) < 8:
-        raise HTTPException(status_code=400, detail="La nuova password deve contenere almeno 8 caratteri.")
+async def auth_change_password(req: ChangePasswordRequest, request: Request):
+    user = request.state.user
+    await _confirm_own_password(request, user, req.current_password)
+    _check_new_password(req.new_password, user["username"], req.current_password)
 
-    new_hash, new_salt = hash_password(req.new_password.strip())
-    update_user_password(user["username"], new_hash, new_salt)
+    update_user_password(user["username"], *await asyncio.to_thread(hash_password, req.new_password))
+    add_audit_event("password_changed", user["username"], client_ip(request), status=200)
+    return {"success": True, "message": "Password aggiornata con successo.", **_new_session(user["username"])}
 
-    return {"success": True, "message": "Password aggiornata con successo."}
+
+# ==========================================
+# USERS & AUDIT LOG (admin only, see backend/security.py)
+# ==========================================
+
+@app.get("/api/users")
+async def list_users_endpoint():
+    return list_users()
+
+
+@app.post("/api/users", status_code=201)
+async def create_user_endpoint(payload: UserCreateModel):
+    if any(u["username"].lower() == payload.username.lower() for u in list_users()):
+        raise HTTPException(status_code=409, detail="Nome utente già in uso. / Username already taken.")
+    _check_new_password(payload.password, payload.username)
+    uid = create_user(payload.username, *await asyncio.to_thread(hash_password, payload.password), payload.role)
+    return next(u for u in list_users() if u["id"] == uid)
+
+
+@app.patch("/api/users/{user_id}")
+async def update_user_endpoint(user_id: str, payload: UserUpdateModel, request: Request):
+    uid = _parse_int_id(user_id)
+    user = get_user_by_id(uid)
+    if not user:
+        raise HTTPException(status_code=404, detail="Utente non trovato. / User not found.")
+    loses_admin = (payload.role not in (None, "admin")) or payload.disabled
+    if user["role"] == "admin" and loses_admin and count_active_admins(exclude_id=uid) == 0:
+        raise HTTPException(status_code=409, detail="Deve restare almeno un amministratore attivo. / At least one active administrator is required.")
+    if uid == request.state.user["id"] and (payload.password or payload.reset_2fa):
+        raise HTTPException(status_code=400, detail="Per il proprio account usare il cambio password e la gestione 2FA. / Use your own password and 2FA settings.")
+
+    if payload.password:
+        _check_new_password(payload.password, user["username"])
+        update_user_password(user["username"], *await asyncio.to_thread(hash_password, payload.password), must_change=True)
+    if payload.reset_2fa:
+        disable_user_totp(user["username"])
+        clear_totp_failures(user["username"])
+    if payload.role and payload.role != user["role"]:
+        set_user_role(uid, payload.role)
+    if payload.disabled is not None and payload.disabled != bool(user["disabled"]):
+        set_user_disabled(uid, payload.disabled)
+    return next(u for u in list_users() if u["id"] == uid)
+
+
+@app.delete("/api/users/{user_id}")
+async def delete_user_endpoint(user_id: str, request: Request):
+    uid = _parse_int_id(user_id)
+    user = get_user_by_id(uid)
+    if not user:
+        raise HTTPException(status_code=404, detail="Utente non trovato. / User not found.")
+    if uid == request.state.user["id"]:
+        raise HTTPException(status_code=409, detail="Non puoi eliminare il tuo account. / You cannot delete your own account.")
+    delete_user(uid)
+    return {"success": True}
+
+
+@app.get("/api/audit-log")
+async def audit_log_endpoint(limit: int = Query(200, ge=1, le=2000)):
+    return get_audit_log(limit)
 
 
 # ==========================================
@@ -1192,11 +1390,13 @@ async def auth_change_password(req: ChangePasswordRequest, authorization: Option
 
 def _mask_settings(s: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(s)
+    out["notify_webhook_configured"] = bool(out.pop("notify_webhook_url", ""))
+    out.setdefault("notify_min_severity", "high")
     raw_key = str(out.get("ai_api_key") or "")
     out["ai_api_key"] = ""
     out["ai_api_key_configured"] = bool(raw_key)
     if len(raw_key) >= 8:
-        out["ai_api_key_masked"] = f"{raw_key[:4]}...{raw_key[-4:]}"
+        out["ai_api_key_masked"] = f"...{raw_key[-4:]}"
     elif raw_key:
         out["ai_api_key_masked"] = "****"
     else:
@@ -1213,6 +1413,27 @@ def _mask_settings(s: Dict[str, Any]) -> Dict[str, Any]:
 @app.get("/api/settings")
 async def get_settings_endpoint():
     return _mask_settings(get_settings())
+
+
+_KEYLESS_AI_PROVIDERS = ("ollama", "offline", "local", "")
+
+
+def _require_key_for_new_destination(stored: Dict[str, Any], incoming: Dict[str, Any]) -> None:
+    """The saved AI key belongs to the provider it was typed for: never hand it to another provider or address."""
+    if not stored.get("ai_api_key"):
+        return
+    changed = any(
+        field in incoming and str(incoming[field] or "").strip().rstrip("/") != str(stored.get(field) or "").strip().rstrip("/")
+        for field in ("ai_provider", "ai_base_url")
+    )
+    if not changed:
+        return
+    if str(incoming.get("ai_provider") or stored.get("ai_provider") or "").lower() in _KEYLESS_AI_PROVIDERS:
+        incoming["ai_api_key"] = ""
+        return
+    raise HTTPException(status_code=400, detail=(
+        "Provider o indirizzo AI modificato: reinserire la chiave API. / AI provider or address changed: enter the API key again."
+    ))
 
 
 @app.put("/api/settings")
@@ -1243,6 +1464,20 @@ async def update_settings_endpoint(payload: SettingsModel):
         incoming_key = str(raw.get("ai_api_key", ""))
         if "ai_api_key" in raw and (incoming_key == "" or "..." in incoming_key or incoming_key == "****"):
             raw.pop("ai_api_key", None)
+        if "ai_api_key" not in raw:
+            _require_key_for_new_destination(get_settings(), raw)
+
+    if raw.pop("clear_notify_webhook", False):
+        raw["notify_webhook_url"] = ""
+    elif not raw.get("notify_webhook_url"):
+        raw.pop("notify_webhook_url", None)
+    else:
+        try:
+            raw["notify_webhook_url"] = await asyncio.to_thread(validate_webhook_url, raw["notify_webhook_url"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    if raw.get("notify_min_severity", "high") not in NOTIFY_LEVELS:
+        raise HTTPException(status_code=400, detail="Severità minima non valida. / Invalid minimum severity.")
 
     update_settings(raw)
     masked = _mask_settings(get_settings())
@@ -1264,23 +1499,38 @@ async def delete_ai_api_key_endpoint():
     }
 
 
+@app.post("/api/settings/test-webhook")
+async def test_webhook_endpoint(payload: WebhookTestModel):
+    url = (payload.url or "").strip() or get_settings().get("notify_webhook_url", "")
+    if not url:
+        raise HTTPException(status_code=400, detail="Nessun webhook configurato. / No webhook configured.")
+    text = "UrielScan: test notification / notifica di prova"
+    host = urllib.parse.urlsplit(url).hostname or ""
+    body: Dict[str, Any] = {"content": text} if host in ("discord.com", "discordapp.com") else {"event": "test", "text": text}
+    if host == "hooks.slack.com":
+        body = {"text": text}
+    try:
+        await asyncio.to_thread(send_webhook, url, body)
+    except Exception as exc:
+        return {"success": False, "message": str(exc)[:200] or type(exc).__name__}
+    return {"success": True, "message": "OK"}
+
+
 @app.post("/api/ai/test")
 async def test_ai_endpoint(settings_override: Optional[SettingsModel] = None):
     current = get_settings()
     if settings_override:
         raw = {k: v for k, v in settings_override.model_dump().items() if v is not None}
-        if "provider" in raw:
-            current["ai_provider"] = raw["provider"]
-        if "api_key" in raw and raw["api_key"] and "..." not in str(raw["api_key"]):
-            current["ai_api_key"] = raw["api_key"]
-        if "model" in raw:
-            current["ai_model"] = raw["model"]
-        if "base_url" in raw:
-            current["ai_base_url"] = raw["base_url"]
-        for k, v in raw.items():
-            if k in ("ai_api_key", "api_key") and (not v or "..." in str(v)):
-                continue
-            current[k] = v
+        override = {
+            field: raw.get(field, raw.get(alias))
+            for field, alias in (("ai_provider", "provider"), ("ai_model", "model"), ("ai_base_url", "base_url"), ("ai_api_key", "api_key"))
+            if raw.get(field, raw.get(alias)) is not None
+        }
+        new_key = str(override.get("ai_api_key") or "")
+        if not new_key or "..." in new_key or new_key == "****":
+            override.pop("ai_api_key", None)
+            _require_key_for_new_destination(current, override)
+        current.update(override)
     try:
         res = await test_ai_connection(current)
     except ValueError as ve:
@@ -1311,11 +1561,7 @@ async def add_organization(org: OrganizationCreateModel):
 
 @app.get("/api/organizations/{org_id}")
 async def get_organization(org_id: str):
-    oid = _parse_int_id(org_id)
-    org = get_organization_by_id(oid)
-    if not org:
-        raise HTTPException(status_code=404, detail="Organizzazione non trovata.")
-    return org
+    return _require_organization(org_id)
 
 
 @app.put("/api/organizations/{org_id}")
@@ -1335,9 +1581,11 @@ async def edit_organization(org_id: str, payload: OrganizationUpdateModel):
 @app.delete("/api/organizations/{org_id}")
 async def remove_organization(org_id: str):
     oid = _parse_int_id(org_id)
+    await asyncio.to_thread(_delete_scan_artifacts, "org_id = ?", (oid,))
     deleted = delete_organization(oid)
     if not deleted:
         raise HTTPException(status_code=404, detail="Organizzazione non trovata.")
+    reload_schedules()
     return {"success": True, "message": "Organizzazione eliminata con successo."}
 
 
@@ -1347,7 +1595,7 @@ async def remove_organization(org_id: str):
 
 @app.get("/api/dashboard/stats")
 async def dashboard_stats(org_id: Optional[str] = Query(None)):
-    oid = _parse_int_id(org_id) if org_id else None
+    oid = _parse_optional_id(org_id)
     return get_dashboard_stats(oid)
 
 
@@ -1368,21 +1616,41 @@ async def nmap_scripts(
 # ==========================================
 
 @app.get("/api/scans")
-async def list_scans(org_id: Optional[str] = Query(None)):
-    oid = _parse_int_id(org_id) if org_id else None
-    return get_scans(org_id=oid)
+async def list_scans(
+    org_id: Optional[str] = Query(None),
+    ids: Optional[str] = Query(None, max_length=1000),
+    light: bool = Query(False),
+):
+    if ids is not None:
+        wanted = [_parse_int_id(i) for i in ids.split(",") if i.strip()][:50]
+        scans = get_scans(ids=wanted) if wanted else []
+    else:
+        scans = get_scans(org_id=_parse_optional_id(org_id))
+    out = [public_scan(s) for s in scans]
+    if light:
+        for s in out:
+            for heavy in ("logs", "hosts", "ai_analysis"):
+                s.pop(heavy, None)
+    return out
+
+
+# What agent/urielscan_probe.py can run
+_PROBE_ENGINES = {"native", "native_net", "native_web", "nmap", "nuclei", "zap"}
+_INTERNAL_SECRET_KEYS = ("password", "azure_client_secret")
+
+
+def _check_targets(targets: str) -> None:
+    valid, rejected = parse_targets(targets)
+    if rejected or not valid:
+        raise HTTPException(status_code=400, detail=(
+            f"Target non validi / Invalid targets: {', '.join(rejected)[:300] or '-'}"
+        ))
 
 
 @app.post("/api/scans", status_code=201)
 async def create_and_start_scan(payload: ScanCreateModel):
-    oid = _parse_int_id(payload.org_id)
-    org = get_organization_by_id(oid)
-    if not org:
-        orgs = get_organizations()
-        if orgs:
-            oid = orgs[0]["id"]
-        else:
-            raise HTTPException(status_code=400, detail="Organizzazione specificata non valida.")
+    oid = _require_organization(payload.org_id, status=400)["id"]
+    _check_targets(payload.targets)
 
     cfg = dict(payload.config or {})
     if payload.nmap_args and "nmap_flags" not in cfg:
@@ -1393,7 +1661,7 @@ async def create_and_start_scan(payload: ScanCreateModel):
         cfg["nuclei_tags"] = payload.nuclei_tags
     if payload.nuclei_severity:
         cfg["nuclei_severities"] = payload.nuclei_severity
-    if payload.web_checks:
+    if payload.web_checks is not None:
         cfg["web_checks"] = payload.web_checks
     if payload.zap_mode and "zap_mode" not in cfg:
         cfg["zap_mode"] = payload.zap_mode
@@ -1402,7 +1670,9 @@ async def create_and_start_scan(payload: ScanCreateModel):
     raw_proxy = payload.proxy_url if payload.proxy_url is not None else cfg.get("proxy_url")
     if raw_proxy is not None and str(raw_proxy).strip():
         try:
-            cfg["proxy_url"] = validate_proxy_url(str(raw_proxy))
+            proxy_url = validate_proxy_url(str(raw_proxy))
+            # Encrypted only when there is something to protect
+            cfg["proxy_url"] = seal_value(proxy_url) if redact_url_credentials(proxy_url) != proxy_url else proxy_url
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
     elif "proxy_url" in cfg:
@@ -1441,9 +1711,10 @@ async def create_and_start_scan(payload: ScanCreateModel):
         cfg["enable_external_osint"] = bool(payload.enable_external_osint)
 
     ephemeral_internal_secrets: Dict[str, str] = {}
-    if isinstance(payload.internal_ad_config, dict):
-        sanitized_iad = dict(payload.internal_ad_config)
-        for secret_key in ("password", "azure_client_secret"):
+    raw_iad = payload.internal_ad_config if isinstance(payload.internal_ad_config, dict) else cfg.pop("internal_ad_config", None)
+    if isinstance(raw_iad, dict):
+        sanitized_iad = dict(raw_iad)
+        for secret_key in _INTERNAL_SECRET_KEYS:
             val = sanitized_iad.pop(secret_key, None)
             if isinstance(val, str) and val:
                 ephemeral_internal_secrets[secret_key] = val
@@ -1451,7 +1722,6 @@ async def create_and_start_scan(payload: ScanCreateModel):
 
     profile = payload.scan_type or payload.scan_profile or "standard"
 
-    from datetime import datetime, timezone
     now_iso = datetime.now(timezone.utc).isoformat()
 
     aid: Optional[int] = None
@@ -1460,6 +1730,12 @@ async def create_and_start_scan(payload: ScanCreateModel):
         agent = get_agent_by_id(aid)
         if not agent:
             raise HTTPException(status_code=400, detail="Agente remoto specificato non trovato.")
+        unsupported = sorted(set(payload.engines or ["native"]) - _PROBE_ENGINES)
+        if unsupported or cfg.get("onion_mode") or cfg.get("proxy_url"):
+            raise HTTPException(status_code=400, detail=(
+                "Non disponibile su una probe remota / Not available on a remote probe: "
+                f"{', '.join(unsupported) or 'proxy / onion mode'}"
+            ))
 
     is_remote = aid is not None
     initial_status = "queued" if is_remote else "running"
@@ -1491,7 +1767,7 @@ async def create_and_start_scan(payload: ScanCreateModel):
             store_ephemeral_scan_secrets(scan_id, ephemeral_internal_secrets)
         start_scan_in_background(scan_id)
 
-    return get_scan_by_id(scan_id)
+    return public_scan(get_scan_by_id(scan_id))
 
 
 @app.get("/api/scans/{scan_id}")
@@ -1500,13 +1776,38 @@ async def get_scan_details(scan_id: str):
     scan = get_scan_by_id(sid)
     if not scan:
         raise HTTPException(status_code=404, detail="Scansione non trovata.")
-    return scan
+    return public_scan(scan)
+
+
+@app.get("/api/scans/{scan_id}/diff")
+async def diff_scan(scan_id: str, base: Optional[str] = Query(None)):
+    """What changed since an earlier scan (by default the previous one on the same targets)."""
+    scan = get_scan_by_id(_parse_int_id(scan_id))
+    if not scan:
+        raise HTTPException(status_code=404, detail="Scansione non trovata.")
+    base_id = _parse_optional_id(base) or find_previous_scan(scan)
+    base_scan = get_scan_by_id(base_id) if base_id else None
+    if base and not base_scan:
+        raise HTTPException(status_code=404, detail="Scansione di confronto non trovata. / Base scan not found.")
+    if not base_scan:
+        return {"base_scan_id": None, "base_scan": None, "new": [], "resolved": [], "persisting": []}
+    if base_scan["org_id"] != scan["org_id"] or base_id == scan["id"]:
+        raise HTTPException(status_code=400, detail="Confrontare due scansioni diverse della stessa organizzazione. / Compare two different scans of the same organization.")
+    return {
+        "base_scan_id": base_id,
+        "base_scan": {
+            **{k: base_scan.get(k) for k in ("id", "name", "targets", "started_at", "completed_at", "status")},
+            "incomplete": bool(base_scan["summary"].get("incomplete")),
+        },
+        **compare_scans(base_id, scan["id"]),
+    }
 
 
 @app.delete("/api/scans/{scan_id}")
 async def delete_scan(scan_id: str):
     sid = _parse_int_id(scan_id)
     stop_scan(sid)
+    await asyncio.to_thread(_delete_scan_artifacts, "id = ?", (sid,))
     conn = get_db_connection()
     with conn:
         conn.execute("DELETE FROM findings WHERE scan_id = ?;", (sid,))
@@ -1555,7 +1856,7 @@ async def get_scan_hosts(scan_id: str):
 @app.get("/api/scans/{scan_id}/export")
 async def export_scan_results(
     scan_id: str,
-    format: str = Query("csv", pattern="^(csv|txt|pdf)$"),
+    format: str = Query("csv", pattern="^(csv|txt|pdf|json|sarif)$"),
     lang: str = Query("en", pattern="^(en|it)$"),
 ):
     orgs = get_organizations()
@@ -1613,12 +1914,18 @@ async def export_scan_results(
         data = export_scan_results_txt(title, targets_str, hosts_list, findings, org_map, lang=lang)
         media_type = "text/plain; charset=utf-8"
         filename = f"urielscan_{safe_slug}.txt"
+    elif fmt in ("json", "sarif"):
+        exporter = export_scan_results_json if fmt == "json" else export_scan_results_sarif
+        data = exporter([public_scan(s) for s in scans_meta], findings, org_map)
+        media_type = "application/json" if fmt == "json" else "application/sarif+json"
+        filename = f"urielscan_{safe_slug}.{'json' if fmt == 'json' else 'sarif'}"
     else:
         export_class = "ESPORTAZIONE RISULTATI SCANSIONE" if is_it else "SCAN RESULTS EXPORT"
         single_recon = (scans_meta[0].get("summary") or {}).get("recon") if len(scans_meta) == 1 else None
         single_cloud = (scans_meta[0].get("summary") or {}).get("cloud_posture") if len(scans_meta) == 1 else None
         single_internal = (scans_meta[0].get("summary") or {}).get("internal_ad") if len(scans_meta) == 1 else None
-        data = generate_pdf_document(
+        data = await asyncio.to_thread(
+            generate_pdf_document,
             report_title=title,
             classification=export_class,
             mssp_profile=mssp_profile,
@@ -1632,6 +1939,7 @@ async def export_scan_results(
             include_evidence=True,
             include_host_topology=True,
             org_map=org_map if len(scans_meta) > 1 else None,
+            engine_status=(scans_meta[0].get("summary") or {}).get("engine_status") if len(scans_meta) == 1 else None,
             lang=lang,
             recon_summary=single_recon,
             cloud_posture=single_cloud,
@@ -1676,8 +1984,8 @@ async def list_all_findings(
         END ASC, cvss DESC, id ASC
     """
     conn = get_db_connection()
-    if org_id:
-        oid = _parse_int_id(org_id)
+    oid = _parse_optional_id(org_id)
+    if oid is not None:
         rows = conn.execute(f"SELECT * FROM findings WHERE org_id = ? ORDER BY {sev_order};", (oid,)).fetchall()
     else:
         rows = conn.execute(f"SELECT * FROM findings ORDER BY {sev_order};").fetchall()
@@ -1707,22 +2015,20 @@ async def update_finding(finding_id: str, payload: FindingStatusUpdateModel):
 
 @app.post("/api/ai/analyze")
 async def ai_analyze_endpoint(req: AIAnalyzeRequest):
-    sid = _parse_int_id(req.scan_id) if req.scan_id else 1
+    if req.scan_id in (None, ""):
+        raise HTTPException(status_code=400, detail="Selezionare una scansione. / Select a scan.")
+    sid = _parse_int_id(req.scan_id)
     scan = get_scan_by_id(sid)
     if not scan:
-        scans = get_scans()
-        if scans:
-            scan = get_scan_by_id(scans[0]["id"])
-            sid = scan["id"]
-        else:
-            raise HTTPException(status_code=404, detail="Scansione non trovata.")
+        raise HTTPException(status_code=404, detail="Scansione non trovata. / Scan not found.")
 
-    all_findings = get_findings_for_scan(sid)
-    if req.finding_ids and len(req.finding_ids) > 0:
+    # False positives are not worth the analyst's time, nor the AI's
+    all_findings = [f for f in get_findings_for_scan(sid) if f["status"] != "false_positive"]
+    if req.finding_ids:
         fids = {_parse_int_id(fid) for fid in req.finding_ids}
         findings_to_analyze = [f for f in all_findings if f["id"] in fids]
         if not findings_to_analyze:
-            findings_to_analyze = all_findings
+            raise HTTPException(status_code=404, detail="Nessuna delle vulnerabilità selezionate appartiene a questa scansione. / None of the selected findings belong to this scan.")
     else:
         findings_to_analyze = all_findings
 
@@ -1740,6 +2046,7 @@ async def ai_analyze_endpoint(req: AIAnalyzeRequest):
         mode=req.mode or "purple_team",
         custom_prompt=req.extra_prompt or req.prompt or "",
         lang=lang,
+        engine_status=(scan.get("summary") or {}).get("engine_status"),
     )
 
     # Provide frontend-compatible alias keys alongside backend keys
@@ -1792,7 +2099,7 @@ async def ai_analyze_endpoint(req: AIAnalyzeRequest):
     if result.get("blue_team_priorities"):
         md_sections += ["", "## Blue Team Hardening Priorities"] + [f"- {p}" for p in result["blue_team_priorities"]]
     if result.get("remediation_script"):
-        md_sections += ["", "## Remediation Playbook", "```bash", str(result["remediation_script"]), "```"]
+        md_sections += ["", "## Remediation Playbook", "*AI-generated: review every command before running it.*", "```bash", str(result["remediation_script"]), "```"]
 
     ai_report_id = f"AIRPT-{secrets.token_hex(4).upper()}"
     ai_title = f"[{ai_mode.replace('_', ' ').upper()}] {scan.get('name', f'Scan #{sid}')}"
@@ -1815,7 +2122,7 @@ async def ai_analyze_endpoint(req: AIAnalyzeRequest):
 
 @app.get("/api/ai/reports")
 async def list_ai_reports_endpoint(org_id: Optional[str] = Query(None)):
-    oid = _parse_int_id(org_id) if org_id else None
+    oid = _parse_optional_id(org_id)
     return get_ai_reports(org_id=oid)
 
 
@@ -1832,16 +2139,17 @@ async def delete_ai_report_endpoint(report_id: str):
 # ==========================================
 
 @app.get("/api/reports")
-async def list_reports(org_id: Optional[int] = Query(None)):
+async def list_reports(org_id: Optional[str] = Query(None)):
+    oid = _parse_optional_id(org_id)
     conn = get_db_connection()
-    if org_id:
+    if oid is not None:
         rows = conn.execute("""
             SELECT r.*, o.name as org_name
             FROM reports r
             JOIN organizations o ON r.org_id = o.id
             WHERE r.org_id = ?
             ORDER BY r.created_at DESC;
-        """, (org_id,)).fetchall()
+        """, (oid,)).fetchall()
     else:
         rows = conn.execute("""
             SELECT r.*, o.name as org_name
@@ -1866,8 +2174,9 @@ async def generate_report_endpoint(req: ReportGenerateRequest):
         is_it = lang.lower().startswith("it")
         default_class = "CONFIDENZIALE - PURPLE TEAM ASSESSMENT" if is_it else "CONFIDENTIAL - PURPLE TEAM ASSESSMENT"
         classification = req.classification if req.classification and req.classification not in ("CONFIDENZIALE - PURPLE TEAM ASSESSMENT", "CONFIDENTIAL - PURPLE TEAM ASSESSMENT") else default_class
-        report_data = generate_html_report(
-            scan_id=req.scan_id,
+        report_data = await asyncio.to_thread(
+            generate_html_report,
+            scan_id=_parse_int_id(req.scan_id),
             classification=classification,
             custom_title=req.title,
             lang=lang
@@ -1916,7 +2225,8 @@ async def export_custom_report_endpoint(req: ReportExportRequest):
     scan_cloud_posture = (scan.get("summary") or {}).get("cloud_posture")
     scan_internal_ad = (scan.get("summary") or {}).get("internal_ad")
     if fmt == "pdf":
-        data = generate_pdf_document(
+        data = await asyncio.to_thread(
+            generate_pdf_document,
             report_title=title,
             classification=classification,
             mssp_profile=mssp_profile,
@@ -1933,11 +2243,13 @@ async def export_custom_report_endpoint(req: ReportExportRequest):
             recon_summary=scan_recon_summary,
             cloud_posture=scan_cloud_posture,
             internal_ad=scan_internal_ad,
+            engine_status=(scan.get("summary") or {}).get("engine_status"),
         )
         media_type = "application/pdf"
         filename = f"urielscan_report_scan_{sid}.pdf"
     elif fmt == "docx":
-        data = generate_docx_report(
+        data = await asyncio.to_thread(
+            generate_docx_report,
             report_title=title,
             classification=classification,
             mssp_profile=mssp_profile,
@@ -1954,15 +2266,21 @@ async def export_custom_report_endpoint(req: ReportExportRequest):
             recon_summary=scan_recon_summary,
             cloud_posture=scan_cloud_posture,
             internal_ad=scan_internal_ad,
+            engine_status=(scan.get("summary") or {}).get("engine_status"),
         )
         media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         filename = f"urielscan_report_scan_{sid}.docx"
     else:
-        report_data = generate_html_report(
+        report_data = await asyncio.to_thread(
+            generate_html_report,
             scan_id=sid,
             classification=classification,
             custom_title=title,
             lang=lang,
+            executive_notes=req.executive_notes or "",
+            include_ai=req.include_ai,
+            include_evidence=req.include_evidence,
+            include_host_topology=req.include_host_topology,
         )
         saved_report_id = report_data.get("id", "")
         file_path = report_data.get("file_path", "")
@@ -2081,8 +2399,8 @@ async def delete_report(report_id: str):
 @app.get("/api/schedules")
 async def list_schedules(org_id: Optional[str] = Query(None)):
     conn = get_db_connection()
-    if org_id:
-        oid = _parse_int_id(org_id)
+    oid = _parse_optional_id(org_id)
+    if oid is not None:
         rows = conn.execute("""
             SELECT s.*, o.name as org_name
             FROM schedules s
@@ -2099,39 +2417,59 @@ async def list_schedules(org_id: Optional[str] = Query(None)):
         """).fetchall()
     conn.close()
 
-    res = []
-    for r in rows:
-        item = dict(r)
-        item["scan_config"] = json.loads(item.get("scan_config_json") or "{}")
-        item["enabled"] = bool(item["enabled"])
-        res.append(item)
-    return res
+    return [_schedule_payload(r) for r in rows]
+
+
+def _check_schedule_trigger(sched: Dict[str, Any]) -> None:
+    try:
+        build_trigger(sched)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _clean_schedule_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Schedules are stored: refuse options that would need a stored secret, and encrypt proxy credentials."""
+    cfg = dict(config or {})
+    iad = cfg.get("internal_ad_config")
+    if isinstance(iad, dict):
+        cfg["internal_ad_config"] = {k: v for k, v in iad.items() if k not in _INTERNAL_SECRET_KEYS}
+    if cfg.get("proxy_url"):
+        try:
+            cfg["proxy_url"] = seal_value(validate_proxy_url(str(cfg["proxy_url"])) or "")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    if cfg.get("agent_id"):
+        cfg["agent_id"] = _parse_int_id(cfg["agent_id"])
+        if not get_agent_by_id(cfg["agent_id"]):
+            raise HTTPException(status_code=400, detail="Agente remoto specificato non trovato.")
+    return cfg
+
+
+def _schedule_payload(row: Any) -> Dict[str, Any]:
+    item = dict(row)
+    cfg = json.loads(item.pop("scan_config_json", None) or "{}")
+    item["scan_config"] = public_scan({"config": cfg})["config"]
+    item["enabled"] = bool(item["enabled"])
+    return item
 
 
 @app.post("/api/schedules", status_code=201)
 async def create_schedule_endpoint(payload: ScheduleCreateModel):
-    oid = _parse_int_id(payload.org_id)
-    org = get_organization_by_id(oid)
-    if not org:
-        orgs = get_organizations()
-        if orgs:
-            oid = orgs[0]["id"]
-        else:
-            raise HTTPException(status_code=400, detail="Organizzazione specificata non valida.")
-
-    cfg = dict(payload.scan_config or {})
+    oid = _require_organization(payload.org_id, status=400)["id"]
+    _check_targets(payload.targets)
+    cfg = _clean_schedule_config(payload.scan_config)
     if payload.profile and "profile" not in cfg:
         cfg["profile"] = payload.profile
+    _check_schedule_trigger(payload.model_dump())
 
-    from datetime import datetime, timezone
     now_iso = datetime.now(timezone.utc).isoformat()
     conn = get_db_connection()
     with conn:
         cur = conn.execute("""
             INSERT INTO schedules (
-                org_id, name, targets, frequency, cron_expr, time_of_day, day_of_week,
+                org_id, name, targets, frequency, cron_expr, time_of_day, day_of_week, day_of_month,
                 scan_config_json, enabled, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """, (
             oid,
             payload.name,
@@ -2140,19 +2478,23 @@ async def create_schedule_endpoint(payload: ScheduleCreateModel):
             payload.cron_expr,
             payload.time_of_day or "02:00",
             str(payload.day_of_week) if payload.day_of_week is not None else "MON",
+            payload.day_of_month or 1,
             json.dumps(cfg),
             1 if payload.enabled else 0,
             now_iso
         ))
         sched_id = cur.lastrowid
-        row = conn.execute("SELECT * FROM schedules WHERE id = ?;", (sched_id,)).fetchone()
     conn.close()
 
     reload_schedules()
-    item = dict(row) if row else {"id": sched_id}
-    item["scan_config"] = cfg
-    item["enabled"] = bool(payload.enabled)
-    return {"success": True, "schedule_id": sched_id, **item}
+    return {"success": True, "schedule_id": sched_id, **_read_schedule(sched_id)}
+
+
+def _read_schedule(schedule_id: int) -> Dict[str, Any]:
+    conn = get_db_connection()
+    row = conn.execute("SELECT * FROM schedules WHERE id = ?;", (schedule_id,)).fetchone()
+    conn.close()
+    return _schedule_payload(row)
 
 
 @app.put("/api/schedules/{schedule_id}")
@@ -2163,6 +2505,12 @@ async def update_schedule_endpoint(schedule_id: str, payload: ScheduleUpdateMode
     if not sched:
         conn.close()
         raise HTTPException(status_code=404, detail="Schedulazione non trovata.")
+
+    merged = {**dict(sched), **{k: v for k, v in payload.model_dump().items() if v is not None}}
+    if payload.enabled is not False:
+        _check_schedule_trigger(merged)
+    if payload.targets is not None:
+        _check_targets(payload.targets)
 
     updates = []
     params = []
@@ -2185,9 +2533,25 @@ async def update_schedule_endpoint(schedule_id: str, payload: ScheduleUpdateMode
     if payload.day_of_week is not None:
         updates.append("day_of_week = ?")
         params.append(str(payload.day_of_week))
-    if payload.scan_config is not None:
+    if payload.day_of_month is not None:
+        updates.append("day_of_month = ?")
+        params.append(payload.day_of_month)
+    if payload.scan_config is not None or payload.profile is not None:
+        stored_cfg = json.loads(sched["scan_config_json"] or "{}")
+        cfg = dict(stored_cfg)
+        if payload.scan_config is not None:
+            incoming_cfg = dict(payload.scan_config)
+            # The UI only ever sees the proxy with its credentials hidden: sent back unchanged, keep the stored one
+            keep_proxy = "://***@" in str(incoming_cfg.get("proxy_url") or "")
+            if keep_proxy:
+                incoming_cfg.pop("proxy_url")
+            cfg = _clean_schedule_config(incoming_cfg)
+            if keep_proxy and stored_cfg.get("proxy_url"):
+                cfg["proxy_url"] = stored_cfg["proxy_url"]
+        if payload.profile is not None:
+            cfg["profile"] = payload.profile
         updates.append("scan_config_json = ?")
-        params.append(json.dumps(payload.scan_config))
+        params.append(json.dumps(cfg))
     if payload.enabled is not None:
         updates.append("enabled = ?")
         params.append(1 if payload.enabled else 0)
@@ -2196,14 +2560,10 @@ async def update_schedule_endpoint(schedule_id: str, payload: ScheduleUpdateMode
         params.append(sid)
         with conn:
             conn.execute(f"UPDATE schedules SET {', '.join(updates)} WHERE id = ?;", params)
-    row = conn.execute("SELECT * FROM schedules WHERE id = ?;", (sid,)).fetchone()
     conn.close()
 
     reload_schedules()
-    item = dict(row) if row else {"id": sid}
-    item["scan_config"] = json.loads(item.get("scan_config_json") or "{}")
-    item["enabled"] = bool(item.get("enabled", True))
-    return {"success": True, "schedule_id": sid, **item}
+    return {"success": True, "schedule_id": sid, **_read_schedule(sid)}
 
 
 @app.delete("/api/schedules/{schedule_id}")
@@ -2228,8 +2588,10 @@ async def schedule_run_now_endpoint(schedule_id: str):
     try:
         new_scan_id = await trigger_schedule_now(sid)
         return {"success": True, "scan_id": new_scan_id, "message": "Scansione avviata immediatamente."}
-    except ValueError as ve:
-        raise HTTPException(status_code=404, detail=str(ve))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ==========================================
@@ -2253,7 +2615,7 @@ async def network_nat_check(targets: str = Query("")):
 
 @app.get("/api/agents")
 async def list_agents(org_id: Optional[str] = Query(None)):
-    oid = _parse_int_id(org_id) if org_id else None
+    oid = _parse_optional_id(org_id)
     return get_agents(org_id=oid)
 
 
@@ -2278,13 +2640,41 @@ def _prune_installer_tickets() -> None:
         _INSTALLER_TICKETS.pop(k, None)
 
 
+_SERVER_URL_RE = re.compile(r"https?://(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~/-]*)?")
+
+
 def _resolve_server_url_from_request(explicit_url: Optional[str], request: Request) -> str:
     server_url = (explicit_url or "").strip().rstrip("/")
-    if server_url:
-        return server_url
-    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
-    return f"{proto}://{host}".rstrip("/")
+    if not server_url:
+        proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+        server_url = f"{proto}://{host}".rstrip("/")
+    # It ends up inside shell and PowerShell commands
+    if not _SERVER_URL_RE.fullmatch(server_url):
+        raise HTTPException(status_code=400, detail="URL del server non valido (http/https). / Invalid server URL (http/https).")
+    return server_url
+
+
+def _installer_token(agent_id: int, payload: ProbeInstallerRequest) -> str:
+    """Key to embed: the one the UI already holds or, on explicit request, a new one that disconnects the installed probe."""
+    token = (payload.token or "").strip()
+    if token:
+        owner = get_agent_by_token(token)
+        if not owner or owner["id"] != agent_id:
+            raise HTTPException(status_code=400, detail="La chiave non appartiene a questa probe. / The key does not belong to this probe.")
+        return token
+    if not payload.rotate:
+        raise HTTPException(status_code=409, detail=(
+            "Serve una nuova chiave: la probe già installata verrà scollegata e andrà reinstallata. / "
+            "A new key is needed: the probe already installed will be disconnected and must be reinstalled."
+        ))
+    rotated = rotate_agent_token(agent_id)
+    if not rotated or not rotated.get("token"):
+        raise HTTPException(status_code=500, detail="Impossibile generare nuova chiave agente.")
+    # Links made with the previous key would install a probe that cannot connect
+    for k in [tk for tk, tv in _INSTALLER_TICKETS.items() if tv.get("agent_id") == agent_id]:
+        _INSTALLER_TICKETS.pop(k, None)
+    return rotated["token"]
 
 
 @app.post("/api/agents/{agent_id}/installer")
@@ -2294,14 +2684,8 @@ async def generate_agent_installer_endpoint(agent_id: str, payload: ProbeInstall
     if not agent:
         raise HTTPException(status_code=404, detail="Agente non trovato.")
 
-    token = (payload.token or "").strip()
-    if not token:
-        rotated = rotate_agent_token(aid)
-        if not rotated or not rotated.get("token"):
-            raise HTTPException(status_code=500, detail="Impossibile generare nuova chiave agente.")
-        token = rotated["token"]
-
     server_url = _resolve_server_url_from_request(payload.server_url, request)
+    token = _installer_token(aid, payload)
     safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", agent.get("name", f"probe-{aid}")).strip("-").lower() or f"probe-{aid}"
 
     try:
@@ -2350,14 +2734,8 @@ async def create_agent_installer_link(agent_id: str, payload: ProbeInstallerRequ
     if not agent:
         raise HTTPException(status_code=404, detail="Agente non trovato.")
 
-    token = (payload.token or "").strip()
-    if not token:
-        rotated = rotate_agent_token(aid)
-        if not rotated or not rotated.get("token"):
-            raise HTTPException(status_code=500, detail="Impossibile generare nuova chiave agente.")
-        token = rotated["token"]
-
     server_url = _resolve_server_url_from_request(payload.server_url, request)
+    token = _installer_token(aid, payload)
     safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", agent.get("name", f"probe-{aid}")).strip("-").lower() or f"probe-{aid}"
     ext = "msi" if payload.platform == "windows_msi" else "sh"
     filename = f"urielscan-probe-{safe_slug}.{ext}"
@@ -2386,11 +2764,17 @@ async def create_agent_installer_link(agent_id: str, payload: ProbeInstallerRequ
             f'[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; '
             f'{insecure_ps}$msi = "$env:TEMP\\{filename}"; '
             f'Invoke-WebRequest -Uri "{download_url}" -OutFile $msi -UseBasicParsing; '
+            # Same product already there: Windows Installer would keep the old key, so remove it first
+            f"Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*' -ErrorAction SilentlyContinue | "
+            f"Where-Object {{ $_.DisplayName -eq 'UrielScan Remote Probe' }} | "
+            f'ForEach-Object {{ Start-Process msiexec.exe -ArgumentList "/x $($_.PSChildName) /qn /norestart" -Wait -WindowStyle Hidden }}; '
             f'Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart" -Wait -WindowStyle Hidden'
         )
     else:
         curl_flags = "-fsSLk" if payload.insecure else "-fsSL"
-        silent_command = f'curl {curl_flags} "{download_url}" -o /tmp/{filename} && sudo bash /tmp/{filename} && rm -f /tmp/{filename}'
+        silent_command = (
+            f'f=$(mktemp) && curl {curl_flags} "{download_url}" -o "$f" && sudo bash "$f"; rm -f "$f"'
+        )
 
     return {
         "agent_id": aid,
@@ -2400,6 +2784,7 @@ async def create_agent_installer_link(agent_id: str, payload: ProbeInstallerRequ
         "download_url": download_url,
         "local_download_path": local_download_path,
         "silent_command": silent_command,
+        "token": token,
         "expires_in_seconds": _INSTALLER_TICKET_TTL_SEC,
     }
 
@@ -2498,28 +2883,57 @@ async def probe_get_next_job(
 ):
     agent = _require_agent(x_agent_token)
     conn = get_db_connection()
-    row = conn.execute("""
-        SELECT id FROM scans
-        WHERE agent_id = ? AND status = 'queued'
-        ORDER BY id ASC LIMIT 1;
-    """, (agent["id"],)).fetchone()
-    if not row:
-        conn.close()
-        return {"job": None}
-
-    job_id = row["id"]
-    from datetime import datetime, timezone
-    now_iso = datetime.now(timezone.utc).isoformat()
-    with conn:
-        conn.execute("""
-            UPDATE scans
-            SET status = 'running', started_at = ?, current_task = 'Picked up by remote probe...'
-            WHERE id = ?;
-        """, (now_iso, job_id))
+    job_id: Optional[int] = None
+    while job_id is None:
+        row = conn.execute(
+            "SELECT id FROM scans WHERE agent_id = ? AND status = 'queued' ORDER BY id ASC LIMIT 1;", (agent["id"],)
+        ).fetchone()
+        if not row:
+            conn.close()
+            return {"job": None}
+        with conn:
+            claimed = conn.execute(
+                """
+                UPDATE scans SET status = 'running', started_at = ?, current_task = 'Picked up by remote probe...'
+                WHERE id = ? AND status = 'queued';
+                """,
+                (datetime.now(timezone.utc).isoformat(), row["id"]),
+            ).rowcount
+        # Two polls at once: only one gets the job
+        job_id = row["id"] if claimed else None
     conn.close()
 
-    job = get_scan_by_id(job_id)
+    scan = get_scan_by_id(job_id)
+    # The probe sits on somebody else's network: give it what it needs to run and nothing more
+    job = {k: scan.get(k) for k in ("id", "org_id", "name", "targets", "scan_profile", "status", "engines")}
+    job["config"] = {k: v for k, v in scan["config"].items() if k not in ("internal_ad_config", "proxy_url", "agent_id")}
     return {"job": job}
+
+
+_MAX_LOG_LINES = 2000
+
+
+def _json_list(value: Any, fallback: Any = None) -> Optional[List[Dict[str, Any]]]:
+    """Probes send lists either as JSON or as a JSON string."""
+    if isinstance(value, str) and value:
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = None
+    if not isinstance(value, list):
+        value = fallback
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else None
+
+
+def _merge_logs(existing: List[Dict[str, Any]], incoming: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Probes up to 1.0 resend the whole log every time: append only what is new."""
+    if not incoming:
+        return existing
+    if existing and incoming[: len(existing)] == existing:
+        merged = incoming
+    else:
+        merged = existing + incoming
+    return merged[-_MAX_LOG_LINES:]
 
 
 @app.post("/api/agent/jobs/{scan_id}/progress")
@@ -2536,31 +2950,16 @@ async def probe_update_progress(
         conn.close()
         raise HTTPException(status_code=404, detail="Job non trovato per questo agente.")
 
-    is_stopped = (row["status"] == "stopped")
+    # Anything but "running" (stopped, failed by the watchdog, already completed) tells the probe to give up
+    is_stopped = row["status"] != "running"
     if not is_stopped:
-        existing_logs = json.loads(row["logs_json"] or "[]")
-        new_logs = payload.logs
-        if new_logs is None and payload.logs_json is not None:
-            if isinstance(payload.logs_json, str):
-                try:
-                    new_logs = json.loads(payload.logs_json)
-                except Exception:
-                    new_logs = []
-            elif isinstance(payload.logs_json, list):
-                new_logs = payload.logs_json
-
-        if new_logs is not None:
-            combined_logs = existing_logs + new_logs
-            logs_to_save = json.dumps(combined_logs)
-        else:
-            logs_to_save = row["logs_json"]
-
+        logs = _merge_logs(json.loads(row["logs_json"] or "[]"), _json_list(payload.logs_json, payload.logs))
         with conn:
-            conn.execute("""
-                UPDATE scans
-                SET progress = ?, current_task = ?, logs_json = ?
-                WHERE id = ?;
-            """, (payload.progress, payload.current_task or "", logs_to_save, sid))
+            conn.execute(
+                "UPDATE scans SET progress = ?, current_task = ?, logs_json = ? WHERE id = ? AND status = 'running';",
+                (payload.progress, (payload.current_task or "")[:300], json.dumps(logs), sid),
+            )
+            conn.execute("UPDATE agents SET last_seen = ? WHERE id = ?;", (datetime.now(timezone.utc).isoformat(), agent["id"]))
     conn.close()
     return {"ok": True, "stop": is_stopped}
 
@@ -2579,102 +2978,53 @@ async def probe_upload_results(
         conn.close()
         raise HTTPException(status_code=404, detail="Job non trovato per questo agente.")
 
-    org_id = row["org_id"]
-    from datetime import datetime, timezone
-    now_iso = datetime.now(timezone.utc).isoformat()
+    if row["status"] in ("completed", "failed"):
+        conn.close()
+        raise HTTPException(status_code=409, detail="Risultati già ricevuti per questo job. / Results already received for this job.")
 
-    # Determine hosts
-    hosts_data = payload.hosts or []
-    if payload.hosts_json:
-        if isinstance(payload.hosts_json, str):
-            try:
-                hosts_data = json.loads(payload.hosts_json)
-            except Exception:
-                pass
-        elif isinstance(payload.hosts_json, list):
-            hosts_data = payload.hosts_json
-
-    # Determine logs
-    existing_logs = json.loads(row["logs_json"] or "[]")
-    incoming_logs = payload.logs or []
-    if payload.logs_json:
-        if isinstance(payload.logs_json, str):
-            try:
-                incoming_logs = json.loads(payload.logs_json)
-            except Exception:
-                pass
-        elif isinstance(payload.logs_json, list):
-            incoming_logs = payload.logs_json
-    final_logs = existing_logs + incoming_logs if incoming_logs else existing_logs
-
-    # Consolidate, deduplicate across engines, and sort findings by severity
-    findings = consolidate_findings(payload.findings or [])
-    crit = sum(1 for f in findings if str(f.get("severity", "")).lower() == "critical")
-    high = sum(1 for f in findings if str(f.get("severity", "")).lower() == "high")
-    med = sum(1 for f in findings if str(f.get("severity", "")).lower() == "medium")
-    low = sum(1 for f in findings if str(f.get("severity", "")).lower() == "low")
-    info = sum(1 for f in findings if str(f.get("severity", "")).lower() == "info")
-    total = len(findings)
-    summary = {
-        "critical": crit,
-        "high": high,
-        "medium": med,
-        "low": low,
-        "info": info,
-        "total": total
+    hosts_data = (_json_list(payload.hosts_json, payload.hosts) or [])[:5000]
+    logs = _merge_logs(json.loads(row["logs_json"] or "[]"), _json_list(payload.logs_json, payload.logs))
+    findings = consolidate_findings([f for f in (payload.findings or []) if isinstance(f, dict)][:20_000])
+    counts = severity_counts(findings)
+    engine_status = {
+        str(name)[:40]: {
+            "status": st.get("status") if st.get("status") in ("ok", "partial", "failed", "skipped") else "failed",
+            "reason": str(st.get("reason") or "")[:600],
+            "findings": int(st["findings"]) if str(st.get("findings", "")).isdigit() else 0,
+        }
+        for name, st in list((payload.engine_status or {}).items())[:20]
     }
+    summary = {
+        "total_hosts": len(hosts_data),
+        "up_hosts": len(hosts_data),
+        "total_ports": sum(len(h["ports"]) for h in hosts_data if isinstance(h.get("ports"), list)),
+        **counts,
+        "total": len(findings),
+        "total_findings": len(findings),
+        **compute_risk(counts),
+        "engine_status": engine_status,
+        "incomplete": payload.status == "failed" or any(st["status"] != "ok" for st in engine_status.values()),
+    }
+    # Results that arrive after a stop are kept, but the scan stays stopped
+    final_status = "stopped" if row["status"] == "stopped" else (payload.status or "completed")
+    task = (payload.error or "Remote probe error")[:300] if final_status == "failed" else (
+        "Stopped: partial results from remote probe" if final_status == "stopped" else "Completed via remote probe"
+    )
 
     with conn:
         conn.execute("DELETE FROM findings WHERE scan_id = ?;", (sid,))
-        for f in findings:
-            conn.execute("""
-                INSERT INTO findings (
-                    scan_id, org_id, host, port, protocol, service,
-                    title, severity, cvss, cve_ids, cwe_id, source_engine,
-                    description, evidence, remediation, mitre_tactic, mitre_technique,
-                    ai_insight, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """, (
-                sid,
-                org_id,
-                str(f.get("host", "")),
-                f.get("port"),
-                str(f.get("protocol", "tcp")),
-                str(f.get("service", "")),
-                str(f.get("title", "Finding")),
-                str(f.get("severity", "info")).lower(),
-                float(f.get("cvss") or 0.0),
-                str(f.get("cve_ids", "")),
-                str(f.get("cwe_id", "")),
-                str(f.get("source_engine", "probe_agent")),
-                str(f.get("description", "")),
-                str(f.get("evidence", "")),
-                str(f.get("remediation", "")),
-                str(f.get("mitre_tactic", "")),
-                str(f.get("mitre_technique", "")),
-                str(f.get("ai_insight", "")),
-                str(f.get("status", "open")),
-                now_iso
-            ))
-
-        conn.execute("""
-            UPDATE scans
-            SET status = 'completed',
-                progress = 100,
-                current_task = 'Completed via remote probe',
-                completed_at = ?,
-                hosts_json = ?,
-                logs_json = ?,
-                summary_json = ?
+        insert_findings(conn, sid, row["org_id"], findings, "probe_agent")
+        conn.execute(
+            """
+            UPDATE scans SET status = ?, progress = 100, current_task = ?, completed_at = ?,
+                             hosts_json = ?, logs_json = ?, summary_json = ?
             WHERE id = ?;
-        """, (
-            now_iso,
-            json.dumps(hosts_data),
-            json.dumps(final_logs),
-            json.dumps(summary),
-            sid
-        ))
+            """,
+            (final_status, task, datetime.now(timezone.utc).isoformat(), json.dumps(hosts_data), json.dumps(logs), json.dumps(summary), sid),
+        )
     conn.close()
+    if final_status != "stopped":
+        notify_scan_finished(sid)
 
     return {"ok": True, "scan_id": sid, "findings_count": len(findings), "summary": summary}
 
@@ -2702,7 +3052,8 @@ if FRONTEND_DIST.is_dir():
 
         index_file = dist_root / "index.html"
         if index_file.is_file():
-            return FileResponse(index_file)
+            # Asset names carry a hash: only this page must be fetched again after an update
+            return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
 
         return HTMLResponse("<h3>UrielScan: Frontend in fase di sviluppo/compilazione.</h3>")
 else:
@@ -2712,6 +3063,5 @@ else:
         <div style="font-family: sans-serif; padding: 40px; text-align: center;">
             <h1 style="color: #7c3aed;">UrielScan API Server Operativo</h1>
             <p>Il backend FastAPI è attivo e funzionante.</p>
-            <p>Accedi alla documentazione interattiva Swagger: <a href="/docs">/docs</a></p>
         </div>
         """)

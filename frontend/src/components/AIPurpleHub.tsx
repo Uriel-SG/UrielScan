@@ -20,14 +20,20 @@ import {
   Download
 } from 'lucide-react';
 import { Scan, Finding, SavedAIReport } from '../types';
-import { api } from '../services/api';
+import { api, downloadBlob } from '../services/api';
 import { useToast, ConfirmModal } from './UIFeedback';
 import { useI18n } from '../i18n/LanguageContext';
+import { usePermissions } from '../utils/permissions';
+import { copyText } from '../utils/ui';
+import { isOpenFinding } from '../utils/scan';
 
 interface AIPurpleHubProps {
   scans: Scan[];
   findings: Finding[];
   selectedScanId: string | null;
+  selectedOrgId: string;
+  /** Findings ticked in the explorer: analysed alone until the user picks another scope. */
+  preselectedFindingIds?: string[];
   onNavigateToReport: () => void;
 }
 
@@ -35,16 +41,30 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
   scans,
   findings,
   selectedScanId,
+  selectedOrgId,
+  preselectedFindingIds = [],
   onNavigateToReport,
 }) => {
   const { lang, locale, L } = useI18n();
   const { showToast } = useToast();
-  const [scanId, setScanId] = useState<string>(selectedScanId || scans[0]?.id || '');
+  const { canOperate } = usePermissions();
+  const [chosenScanId, setScanId] = useState<string>(selectedScanId || '');
+  // 'ALL' or a scan of another tenant cannot be analysed: fall back to the first one listed
+  const scanId = scans.some((s) => s.id === chosenScanId) ? chosenScanId : scans[0]?.id || '';
+  const preselected = findings.filter((f) => f.scan_id === scanId && preselectedFindingIds.includes(f.id));
   const [analysisMode, setAnalysisMode] = useState<'purple' | 'red' | 'blue' | 'executive'>('purple');
-  const [scopeType, setScopeType] = useState<'all' | 'critical_only'>('all');
+  const [scopeType, setScopeType] = useState<'all' | 'critical_only' | 'selected'>(preselectedFindingIds.length > 0 ? 'selected' : 'all');
   const [extraPrompt, setExtraPrompt] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [copiedScript, setCopiedScript] = useState<boolean>(false);
+
+  const [analysisResult, setAnalysisResult] = useState<{
+    executive_summary: string;
+    red_team_paths: string[];
+    blue_team_priorities: string[];
+    mitre_techniques: { id: string; name: string; tactic: string; description: string }[];
+    remediation_script?: string;
+  } | null>(null);
 
   const [savedAiReports, setSavedAiReports] = useState<SavedAIReport[]>([]);
   const [activeSavedReport, setActiveSavedReport] = useState<SavedAIReport | null>(null);
@@ -57,16 +77,20 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
 
   const loadAiReports = async () => {
     try {
-      const rows = await api.getAiReports();
-      setSavedAiReports(rows);
-    } catch {
-      // ignore
+      setSavedAiReports(await api.getAiReports(selectedOrgId));
+    } catch (err: any) {
+      showToast(err.message, 'error');
     }
   };
 
   useEffect(() => {
     loadAiReports();
-  }, []);
+  }, [selectedOrgId]);
+
+  // A result shown for one scan must not look like the result of another
+  useEffect(() => {
+    setAnalysisResult(null);
+  }, [scanId]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -74,8 +98,15 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
         setIsDropdownOpen(false);
       }
     };
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsDropdownOpen(false);
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onEscape);
+    };
   }, []);
 
   const formatAiDate = (iso?: string) => {
@@ -86,22 +117,8 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
   };
 
   const downloadMarkdownReport = (rep: SavedAIReport) => {
-    const blob = new Blob([rep.content_md || ''], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${rep.id}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([rep.content_md || ''], { type: 'text/markdown;charset=utf-8' }), `${rep.id}.md`);
   };
-
-  const [analysisResult, setAnalysisResult] = useState<{
-    executive_summary: string;
-    red_team_paths: string[];
-    blue_team_priorities: string[];
-    mitre_techniques: { id: string; name: string; tactic: string; description: string }[];
-    remediation_script?: string;
-  } | null>(null);
 
   const handleRunAnalysis = async () => {
     if (!scanId) {
@@ -109,16 +126,24 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
       return;
     }
 
+    let findingIds: string[] | undefined;
+    if (scopeType !== 'all') {
+      const chosen = scopeType === 'selected'
+        ? preselected
+        : findings.filter((f) => f.scan_id === scanId && isOpenFinding(f) && (f.severity === 'Critical' || f.severity === 'High'));
+      // An empty list must stop here: the backend would read it as "all findings"
+      if (chosen.length === 0) {
+        showToast(L('This scan has no findings in the chosen scope.', 'Questa scansione non ha finding nel perimetro scelto.'), 'warning');
+        return;
+      }
+      findingIds = chosen.map((f) => f.id);
+    }
+
     setIsLoading(true);
     try {
-      const scanFindings = findings.filter((f) => f.scan_id === scanId);
-      const targetFindings = scopeType === 'critical_only'
-        ? scanFindings.filter((f) => f.severity === 'Critical' || f.severity === 'High')
-        : scanFindings;
-
       const result = await api.analyzeWithAI({
         scan_id: scanId,
-        finding_ids: targetFindings.map((f) => f.id),
+        finding_ids: findingIds,
         mode: analysisMode,
         extra_prompt: extraPrompt.trim() || undefined,
         lang,
@@ -135,8 +160,11 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
     }
   };
 
-  const copyScript = (code: string) => {
-    navigator.clipboard.writeText(code);
+  const copyScript = async (code: string) => {
+    if (!(await copyText(code))) {
+      showToast(L('Copy not allowed by the browser. Select the text manually.', 'Copia non consentita dal browser. Seleziona il testo a mano.'), 'warning');
+      return;
+    }
     setCopiedScript(true);
     setTimeout(() => setCopiedScript(false), 2000);
     showToast(L('Mitigation script copied.', 'Script di mitigazione copiato.'), 'info');
@@ -238,17 +266,19 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
                           onClick={() => downloadMarkdownReport(rep)}
                           className="btn-secondary px-2 py-1 text-[11px] inline-flex items-center"
                           title={L('Download Markdown (.md)', 'Scarica Markdown (.md)')}
+                          aria-label={L('Download Markdown (.md)', 'Scarica Markdown (.md)')}
                         >
                           <Download className="w-3 h-3" />
                         </button>
-                        <button
+                        {canOperate && <button
                           type="button"
+                          aria-label={L('Delete AI Report', 'Elimina Report AI')}
                           onClick={() => setAiToDelete(rep)}
                           className="btn-secondary px-2 py-1 text-[11px] text-red-400 hover:border-red-500/60 inline-flex items-center"
                           title={L('Delete AI Report', 'Elimina Report AI')}
                         >
                           <Trash2 className="w-3 h-3" />
-                        </button>
+                        </button>}
                       </td>
                     </tr>
                   ))}
@@ -273,17 +303,15 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
             if (!aiToDelete) return;
             setIsDeletingAi(true);
             try {
-              const ok = await api.deleteAiReport(aiToDelete.id);
-              if (ok) {
-                setSavedAiReports((prev) => prev.filter((item) => item.id !== aiToDelete.id));
-                if (activeSavedReport?.id === aiToDelete.id) {
-                  setActiveSavedReport(null);
-                }
-                showToast(L('AI report deleted.', 'Report AI eliminato.'), 'success');
-              }
+              await api.deleteAiReport(aiToDelete.id);
+              setSavedAiReports((prev) => prev.filter((item) => item.id !== aiToDelete.id));
+              setActiveSavedReport((prev) => (prev?.id === aiToDelete.id ? null : prev));
+              showToast(L('AI report deleted.', 'Report AI eliminato.'), 'success');
+              setAiToDelete(null);
+            } catch (err: any) {
+              showToast(err.message, 'error');
             } finally {
               setIsDeletingAi(false);
-              setAiToDelete(null);
             }
           }}
         />
@@ -335,7 +363,8 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
               <button
                 type="button"
                 onClick={() => setIsDropdownOpen((prev) => !prev)}
-                className="input-industrial px-2.5 py-1 text-left flex items-center justify-between gap-3 min-w-[260px] max-w-[430px]"
+                aria-expanded={isDropdownOpen}
+                className="input-industrial px-2.5 py-1 text-left flex items-center justify-between gap-3 w-[430px] max-w-[calc(100vw-3.5rem)]"
               >
                 <div className="min-w-0">
                   {activeSavedReport ? (
@@ -344,7 +373,7 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
                         {activeSavedReport.title}
                       </div>
                       <div className="text-[10px] font-mono text-theme-muted truncate">
-                        {formatAiDate(activeSavedReport.created_at)} • {activeSavedReport.model_used || 'local'}
+                        {formatAiDate(activeSavedReport.created_at)} • {activeSavedReport.model_used || L('model not recorded', 'modello non registrato')}
                       </div>
                     </>
                   ) : savedAiReports.length > 0 ? (
@@ -366,7 +395,7 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
               </button>
 
               {isDropdownOpen && savedAiReports.length > 0 && (
-                <div className="absolute left-0 top-full mt-1 w-96 bg-panel border border-theme rounded shadow-xl z-50 max-h-72 overflow-y-auto py-1">
+                <div className="absolute left-0 top-full mt-1 w-96 max-w-[calc(100vw-3.5rem)] bg-panel border border-theme rounded shadow-xl z-50 max-h-72 overflow-y-auto py-1">
                   {savedAiReports.map((rep) => (
                     <button
                       key={rep.id}
@@ -412,7 +441,7 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
             <div>
               <div className="text-xs font-bold text-theme-primary">{activeSavedReport.title}</div>
               <div className="text-[10px] font-mono text-theme-muted">
-                {formatAiDate(activeSavedReport.created_at)} • {activeSavedReport.org_name || `Org #${activeSavedReport.org_id}`} • {activeSavedReport.model_used || 'local'}
+                {formatAiDate(activeSavedReport.created_at)} • {activeSavedReport.org_name || `Org #${activeSavedReport.org_id}`} • {activeSavedReport.model_used || L('model not recorded', 'modello non registrato')}
               </div>
             </div>
             <div className="flex items-center space-x-1.5">
@@ -443,10 +472,11 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
       <div className="card-industrial p-4 space-y-3">
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div>
-            <label className="block text-xs font-medium text-theme-secondary mb-1">
+            <label htmlFor="ai-scan" className="block text-xs font-medium text-theme-secondary mb-1">
               {L('Source Scan', 'Scansione di Origine')}
             </label>
             <select
+              id="ai-scan"
               value={scanId}
               onChange={(e) => setScanId(e.target.value)}
               className="input-industrial w-full px-2.5 py-1.5 text-xs"
@@ -460,10 +490,11 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-theme-secondary mb-1">
+            <label htmlFor="ai-mode" className="block text-xs font-medium text-theme-secondary mb-1">
               {L('Analysis Mode', 'Modalità Analisi')}
             </label>
             <select
+              id="ai-mode"
               value={analysisMode}
               onChange={(e) => setAnalysisMode(e.target.value as any)}
               className="input-industrial w-full px-2.5 py-1.5 text-xs"
@@ -476,14 +507,18 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-theme-secondary mb-1">
+            <label htmlFor="ai-scope" className="block text-xs font-medium text-theme-secondary mb-1">
               {L('Analysis Scope', 'Perimetro di Analisi')}
             </label>
             <select
+              id="ai-scope"
               value={scopeType}
               onChange={(e) => setScopeType(e.target.value as any)}
               className="input-industrial w-full px-2.5 py-1.5 text-xs"
             >
+              {(preselected.length > 0 || scopeType === 'selected') && (
+                <option value="selected">{L('Findings selected in the explorer', "Finding selezionati nell'explorer")} ({preselected.length})</option>
+              )}
               <option value="all" className="bg-panel text-theme-primary">{L('All findings', 'Tutti i findings')}</option>
               <option value="critical_only" className="bg-panel text-theme-primary">{L('Critical & High only', 'Solo Critiche & Alte')}</option>
             </select>
@@ -491,11 +526,12 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-theme-secondary mb-1">
+          <label htmlFor="ai-prompt" className="block text-xs font-medium text-theme-secondary mb-1">
             {L('Special Instructions & Specific Focus (Optional)', 'Istruzioni Speciali & Focus Specifico (Opzionale)')}
           </label>
-          <div className="flex gap-2">
+          <div className="flex flex-col sm:flex-row gap-2">
             <input
+              id="ai-prompt"
               type="text"
               value={extraPrompt}
               onChange={(e) => setExtraPrompt(e.target.value)}
@@ -504,8 +540,9 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
             />
             <button
               onClick={handleRunAnalysis}
-              disabled={isLoading}
-              className="btn-primary flex items-center space-x-1.5 px-4 py-1.5 text-xs font-semibold shrink-0 disabled:opacity-50"
+              disabled={isLoading || !scanId || !canOperate}
+              title={!canOperate ? L('Your role can only read.', 'Il tuo ruolo è di sola lettura.') : undefined}
+              className="btn-primary justify-center flex items-center space-x-1.5 px-4 py-1.5 text-xs font-semibold shrink-0 disabled:opacity-50"
             >
               {isLoading ? (
                 <>
@@ -531,11 +568,11 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
             <div className="flex items-center justify-between text-xs font-mono">
               <span className="font-bold text-theme-accent uppercase flex items-center space-x-1.5">
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>Executive AI Summary</span>
+                <span>{L('Executive AI Summary', 'Sintesi Esecutiva AI')}</span>
               </span>
               <span className="text-[10px] text-theme-muted uppercase">{L('AI Correlation', 'Correlazione AI')}</span>
             </div>
-            <p className="text-xs text-theme-primary leading-relaxed">
+            <p className="text-xs text-theme-primary leading-relaxed whitespace-pre-line">
               {analysisResult.executive_summary}
             </p>
           </div>
@@ -594,8 +631,8 @@ export const AIPurpleHub: React.FC<AIPurpleHubProps> = ({
               <span>{L('MITRE ATT&CK Technique Mapping', 'Mappatura Tecniche MITRE ATT&CK')}</span>
             </h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-              {analysisResult.mitre_techniques.map((tech) => (
-                <div key={tech.id} className="p-2.5 rounded bg-subtle border border-theme space-y-1">
+              {analysisResult.mitre_techniques.map((tech, idx) => (
+                <div key={`${tech.id}-${idx}`} className="p-2.5 rounded bg-subtle border border-theme space-y-1">
                   <div className="flex items-center justify-between text-xs font-mono">
                     <span className="font-bold text-theme-accent">{tech.id}</span>
                     <span className="text-[10px] text-theme-muted uppercase">{tech.tactic}</span>

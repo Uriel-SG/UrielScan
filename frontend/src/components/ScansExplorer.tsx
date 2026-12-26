@@ -2,16 +2,12 @@ import React, { useState, useEffect, useRef } from 'react';
 import { 
   Radar, 
   Search, 
-  Filter, 
   Terminal, 
   Server, 
   Sparkles, 
-  CheckCircle2, 
-  AlertTriangle, 
   X, 
   StopCircle, 
   Trash2, 
-  Layers, 
   Copy, 
   Check, 
   Clock, 
@@ -27,21 +23,28 @@ import {
   Radio
 } from 'lucide-react';
 import { Scan, Finding, HostInfo, FindingStatus, SeverityLevel, Organization } from '../types';
-import { api } from '../services/api';
+import { api, type ScanExportFormat } from '../services/api';
 import { useToast, ConfirmModal } from './UIFeedback';
 import { useI18n } from '../i18n/LanguageContext';
+import { usePermissions } from '../utils/permissions';
+import { clickable, copyText, useDialog } from '../utils/ui';
+import { engineLabel, formatDateTime, isActiveScan } from '../utils/scan';
+import { EngineOutcomePanel, ScanChanges, ScanStatusPill } from './ScanOutcome';
+
+export type ExplorerTab = 'findings' | 'hosts' | 'recon' | 'changes' | 'logs';
 
 interface ScansExplorerProps {
   scans: Scan[];
   organizations?: Organization[];
   selectedScanId: string | null;
   onSelectScan: (scanId: string) => void;
-  onStopScan: (scanId: string) => void;
-  onDeleteScan: (scanId: string) => void;
+  onStopScan: (scanId: string) => void | Promise<void>;
+  onDeleteScan: (scanId: string) => void | Promise<void>;
   onAnalyzeWithAI: (scanId: string, findingIds?: string[]) => void;
+  onFindingUpdated?: (finding: Finding) => void;
   onNavigateToNewScan?: () => void;
   initialSelectedFinding?: Finding | null;
-  initialTab?: 'findings' | 'hosts' | 'logs';
+  initialTab?: ExplorerTab;
   initialSeverityFilter?: string;
   initialEngineFilter?: string;
 }
@@ -54,6 +57,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
   onStopScan,
   onDeleteScan,
   onAnalyzeWithAI,
+  onFindingUpdated,
   onNavigateToNewScan,
   initialSelectedFinding,
   initialTab,
@@ -62,11 +66,16 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
 }) => {
   const { lang, locale, L } = useI18n();
   const { showToast } = useToast();
-  const [activeTab, setActiveTab] = useState<'findings' | 'hosts' | 'recon' | 'logs'>((initialTab as any) || 'findings');
+  const { canOperate } = usePermissions();
+  const [requestedTab, setActiveTab] = useState<ExplorerTab>(initialTab || 'findings');
   const [findings, setFindings] = useState<Finding[]>([]);
   const [hosts, setHosts] = useState<(HostInfo & { org_id?: string; scan_name?: string })[]>([]);
   const [isLoadingDetails, setIsLoadingDetails] = useState<boolean>(false);
-  const [exportingFormat, setExportingFormat] = useState<'csv' | 'txt' | 'pdf' | null>(null);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+  // Full scan(s) with hosts and logs: the list kept by App is the light one.
+  const [details, setDetails] = useState<Scan[]>([]);
+  const [isStopping, setIsStopping] = useState<boolean>(false);
+  const [exportingFormat, setExportingFormat] = useState<ScanExportFormat | null>(null);
   const [isScanDropdownOpen, setIsScanDropdownOpen] = useState<boolean>(false);
   const [showAllScansHistory, setShowAllScansHistory] = useState<boolean>(false);
   const [historySearch, setHistorySearch] = useState<string>('');
@@ -82,10 +91,17 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
       setOpenRowMenu(null);
     };
     const handleScroll = () => setOpenRowMenu(null);
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      setOpenRowMenu(null);
+      setIsScanDropdownOpen(false);
+    };
+    document.addEventListener('keydown', handleEscape);
     document.addEventListener('mousedown', handleClickOutside);
     window.addEventListener('scroll', handleScroll, true);
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEscape);
       window.removeEventListener('scroll', handleScroll, true);
     };
   }, []);
@@ -98,7 +114,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
   };
 
   const formatScanDuration = (startedAt?: string, completedAt?: string, status?: string) => {
-    if (status === 'queued') return L('Queued on probe...', 'In coda sulla sonda...');
+    if (status === 'queued' || status === 'pending') return L('Queued...', 'In coda...');
     if (status === 'running') return L('In progress...', 'In corso...');
     if (!startedAt || !completedAt) return L('N/A', 'N/D');
     const start = new Date(startedAt).getTime();
@@ -129,7 +145,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
     return found ? found.name : `Scan #${scanId}`;
   };
 
-  const handleExportScan = async (format: 'csv' | 'txt' | 'pdf') => {
+  const handleExportScan = async (format: ScanExportFormat) => {
     const targetId = isAllScansMode ? 'ALL' : currentScan?.id;
     if (!targetId) return;
     setExportingFormat(format);
@@ -174,60 +190,60 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
     ? undefined
     : scans.find((s) => s.id === selectedScanId) || scans[0];
   const lastFetchedIdRef = React.useRef<string | null>(null);
+  const tab: ExplorerTab =
+    (requestedTab === 'recon' && !currentScan?.recon) || (requestedTab === 'changes' && !currentScan) ? 'findings' : requestedTab;
+  const scopeKey = isAllScansMode ? `ALL:${scans.map((s) => s.id).join(',')}` : currentScan?.id || '';
 
-  // Load findings and hosts when currentScan ID changes, or in ALL scans mode, or when scan transitions running -> completed
+  // Another scan or tenant: the old selection does not apply any more
   useEffect(() => {
-    if (isAllScansMode) {
-      const isNewSelection = lastFetchedIdRef.current !== 'ALL';
-      if (isNewSelection) {
-        setIsLoadingDetails(true);
-        lastFetchedIdRef.current = 'ALL';
-      }
-      const allowedScanIds = new Set(scans.map((s) => String(s.id)));
-      api.getFindings()
-        .then((allF) => {
-          const scopedF = allF.filter((f) => allowedScanIds.has(String(f.scan_id)));
-          setFindings(scopedF);
-          const aggHosts: (HostInfo & { org_id?: string; scan_name?: string })[] = [];
-          for (const sc of scans) {
-            for (const h of sc.hosts || []) {
-              aggHosts.push({ ...h, org_id: sc.org_id, scan_name: sc.name });
-            }
-          }
-          setHosts(aggHosts);
-          setIsLoadingDetails(false);
-        })
-        .catch((e) => {
-          console.warn('Errore caricamento aggregato MSP:', e);
-          setIsLoadingDetails(false);
-        });
-    } else if (currentScan) {
-      const isNewScanSelection = lastFetchedIdRef.current !== currentScan.id;
-      if (isNewScanSelection) {
-        setIsLoadingDetails(true);
-        lastFetchedIdRef.current = currentScan.id;
-      }
-      Promise.all([
-        api.getFindings(currentScan.id),
-        api.getHosts(currentScan.id)
-      ]).then(([fList, hList]) => {
-        setFindings(fList);
-        const rawHosts = hList.length > 0 ? hList : (currentScan.hosts || []);
-        setHosts(rawHosts.map((h) => ({ ...h, org_id: currentScan.org_id, scan_name: currentScan.name })));
-        setIsLoadingDetails(false);
-      }).catch((e) => {
-        console.warn('Errore caricamento dettagli scansione:', e);
-        setIsLoadingDetails(false);
-      });
-    } else {
+    setSelectedFindingIds([]);
+  }, [scopeKey]);
+
+  const selectScan = (id: string) => {
+    setInspectingFinding(null);
+    onSelectScan(id);
+  };
+
+  // Load findings, hosts and logs when the scan changes, when it ends, or when its counters move.
+  // `cancelled` drops answers that arrive after the user has moved to another scan.
+  useEffect(() => {
+    if (!scopeKey) {
       setFindings([]);
       setHosts([]);
+      setDetails([]);
       lastFetchedIdRef.current = null;
+      return;
     }
+    let cancelled = false;
+    if (lastFetchedIdRef.current !== scopeKey) {
+      lastFetchedIdRef.current = scopeKey;
+      setIsLoadingDetails(true);
+      setFindings([]);
+      setHosts([]);
+      setDetails([]);
+    }
+    const load = async () => {
+      if (isAllScansMode) {
+        const allowed = new Set(scans.map((s) => s.id));
+        const all = await api.getFindings();
+        if (!cancelled) setFindings(all.filter((f) => allowed.has(f.scan_id)));
+        return;
+      }
+      const [fList, full] = await Promise.all([api.getFindings(currentScan!.id), api.getScan(currentScan!.id)]);
+      if (cancelled) return;
+      setFindings(fList);
+      setDetails([full]);
+      setHosts((full.hosts || []).map((h) => ({ ...h, org_id: full.org_id, scan_name: full.name })));
+    };
+    load()
+      .then(() => !cancelled && setDetailsError(null))
+      .catch((e) => !cancelled && setDetailsError(e.message))
+      .finally(() => !cancelled && setIsLoadingDetails(false));
+    return () => {
+      cancelled = true;
+    };
   }, [
-    isAllScansMode,
-    scans.length,
-    currentScan?.id,
+    scopeKey,
     currentScan?.status,
     currentScan?.findings_count?.critical,
     currentScan?.findings_count?.high,
@@ -236,21 +252,52 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
     currentScan?.findings_count?.info,
   ]);
 
+  // Hosts and logs of every scan are heavy: in the aggregated view they load only when asked for.
+  const needsAllDetails = isAllScansMode && (tab === 'hosts' || tab === 'logs');
+  const [isLoadingAllDetails, setIsLoadingAllDetails] = useState<boolean>(false);
+  useEffect(() => {
+    if (!needsAllDetails) return;
+    let cancelled = false;
+    setIsLoadingAllDetails(true);
+    (async () => {
+      const full: Scan[] = [];
+      for (let i = 0; i < scans.length; i += 50) {
+        full.push(...(await api.getScans({ ids: scans.slice(i, i + 50).map((s) => s.id) })));
+        if (cancelled) return;
+      }
+      setDetails(full);
+      setHosts(full.flatMap((sc) => (sc.hosts || []).map((h) => ({ ...h, org_id: sc.org_id, scan_name: sc.name }))));
+    })()
+      .then(() => !cancelled && setDetailsError(null))
+      .catch((e) => !cancelled && setDetailsError(e.message))
+      .finally(() => !cancelled && setIsLoadingAllDetails(false));
+    return () => {
+      cancelled = true;
+    };
+  }, [needsAllDetails, scopeKey]);
+
   useEffect(() => {
     if (initialSelectedFinding) {
       setInspectingFinding(initialSelectedFinding);
     }
   }, [initialSelectedFinding]);
 
+  const findingStatusOptions: { value: FindingStatus; label: string }[] = [
+    { value: 'open', label: L('Open', 'Aperto') },
+    { value: 'in_progress', label: L('In Progress', 'In Corso') },
+    { value: 'resolved', label: L('Resolved', 'Risolto') },
+    { value: 'false_positive', label: L('False Pos.', 'Falso Pos.') },
+  ];
+
   // Handle Finding status update
   const handleUpdateStatus = async (id: string, newStatus: FindingStatus) => {
     try {
       const updated = await api.updateFindingStatus(id, newStatus);
       setFindings((prev) => prev.map((f) => (f.id === id ? updated : f)));
-      if (inspectingFinding && inspectingFinding.id === id) {
-        setInspectingFinding(updated);
-      }
-      showToast(L(`Vulnerability status set to "${newStatus}".`, `Stato vulnerabilità impostato su "${newStatus}".`), 'info');
+      setInspectingFinding((prev) => (prev?.id === id ? updated : prev));
+      onFindingUpdated?.(updated);
+      const label = findingStatusOptions.find((o) => o.value === newStatus)?.label || newStatus;
+      showToast(L(`Vulnerability status set to "${label}".`, `Stato vulnerabilità impostato su "${label}".`), 'info');
     } catch (err: any) {
       showToast(err.message || L('Error updating vulnerability.', 'Errore aggiornamento vulnerabilità.'), 'error');
     }
@@ -267,18 +314,24 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
         lang: lang,
       });
 
+      const redTeam = result.red_team_paths[0] || '';
+      const blueTeam = result.blue_team_priorities[0] || '';
+      if (!redTeam && !blueTeam) {
+        throw new Error(L('The AI returned no usable content for this finding.', "L'AI non ha restituito contenuti utili per questo finding."));
+      }
       const enrichedFinding: Finding = {
         ...finding,
         ai_insight: {
-          red_team_scenario: result.red_team_paths[0] || L('Attack vector identified by AI model.', 'Vettore di attacco identificato dal modello AI.'),
-          blue_team_fix: result.blue_team_priorities[0] || L('Apply recommended countermeasures.', 'Applica le contromisure consigliate.'),
+          red_team_scenario: redTeam,
+          blue_team_fix: blueTeam,
           code_snippet: result.remediation_script,
-          mitre_attack_id: result.mitre_techniques[0]?.id || 'T1190'
+          mitre_attack_id: result.mitre_techniques[0]?.id
         }
       };
 
       setFindings((prev) => prev.map((f) => (f.id === finding.id ? enrichedFinding : f)));
-      setInspectingFinding(enrichedFinding);
+      setInspectingFinding((prev) => (prev?.id === finding.id ? enrichedFinding : prev));
+      onFindingUpdated?.(enrichedFinding);
       showToast(L('Purple Team AI insight completed.', 'Approfondimento Purple Team AI completato.'), 'success');
     } catch (err: any) {
       showToast(err.message || L('AI analysis failed.', 'Analisi AI fallita.'), 'error');
@@ -293,8 +346,63 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
     );
   };
 
-  const copyToClipboard = (text: string) => {
-    navigator.clipboard.writeText(text);
+  const analyzeSelected = () => {
+    const chosen = findings.filter((f) => selectedFindingIds.includes(f.id));
+    const scanIds = new Set(chosen.map((f) => f.scan_id));
+    // An analysis belongs to one scan: mixing sessions would file it under the wrong one.
+    if (scanIds.size !== 1) {
+      showToast(L('Select findings of a single scan to analyze them together.', 'Seleziona finding di una sola scansione per analizzarli insieme.'), 'warning');
+      return;
+    }
+    onAnalyzeWithAI(chosen[0].scan_id, chosen.map((f) => f.id));
+  };
+
+  const handleStop = async () => {
+    if (!currentScan) return;
+    setIsStopping(true);
+    try {
+      await onStopScan(currentScan.id);
+    } finally {
+      setIsStopping(false);
+    }
+  };
+
+  const confirmDelete = async () => {
+    const target = scanToDelete || currentScan;
+    if (!target) return;
+    setIsDeleting(true);
+    try {
+      await onDeleteScan(target.id);
+      setIsDeleteModalOpen(false);
+      setScanToDelete(null);
+    } catch {
+      // the error is already shown: the dialog stays open to retry
+    } finally {
+      setIsDeleting(false);
+    }
+  };
+
+  const drawerRef = useDialog(Boolean(inspectingFinding), () => setInspectingFinding(null));
+
+  const displayLogs = isAllScansMode
+    ? details.flatMap((s) => s.logs.map((l) => `[${getOrgName(s.org_id)} — ${s.name}] ${l}`))
+    : (currentScan && currentScan.logs.length >= (details[0]?.logs.length ?? 0) ? currentScan.logs : details[0]?.logs ?? []);
+
+  // Follow a running console, unless the user has scrolled up to read.
+  const consoleRef = useRef<HTMLDivElement>(null);
+  const followLogsRef = useRef<boolean>(true);
+  const isLive = Boolean(currentScan && isActiveScan(currentScan));
+  useEffect(() => {
+    if (tab === 'logs' && isLive && followLogsRef.current && consoleRef.current) {
+      consoleRef.current.scrollTop = consoleRef.current.scrollHeight;
+    }
+  }, [tab, isLive, displayLogs.length]);
+
+  const copyToClipboard = async (text: string) => {
+    if (!(await copyText(text))) {
+      showToast(L('Copy not allowed by the browser. Select the text manually.', 'Copia non consentita dal browser. Seleziona il testo a mano.'), 'warning');
+      return;
+    }
     setCopiedEvidence(true);
     setTimeout(() => setCopiedEvidence(false), 2000);
     showToast(L('Evidence copied to clipboard.', 'Evidenza copiata negli appunti.'), 'info');
@@ -336,7 +444,8 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
       f.host.toLowerCase().includes(searchQuery.toLowerCase()) ||
       f.description.toLowerCase().includes(searchQuery.toLowerCase()) ||
       orgName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      (f.service && f.service.toLowerCase().includes(searchQuery.toLowerCase()));
+      (f.service && f.service.toLowerCase().includes(searchQuery.toLowerCase())) ||
+      f.cve_ids.some((c) => c.toLowerCase().includes(searchQuery.toLowerCase()));
 
     const matchOrg =
       selectedOrgFilter === 'all' || String(f.org_id) === String(selectedOrgFilter);
@@ -372,14 +481,20 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
     }
   };
 
-  const displayLogs = isAllScansMode
-    ? scans.flatMap((s) => (s.logs || []).map((l) => `[${getOrgName(s.org_id)} — ${s.name}] ${l}`))
-    : (currentScan?.logs || []);
+  const allVisibleSelected = filteredFindings.length > 0 && filteredFindings.every((f) => selectedFindingIds.includes(f.id));
+  // Offer the engines that really appear in the loaded findings, plus the active deep-link filter
+  const engineOptions = [...new Set([
+    ...findings.flatMap((f) => f.source_engine.toLowerCase().split('+')).filter(Boolean),
+    ...(selectedEngine !== 'all' ? [selectedEngine.toLowerCase()] : []),
+  ])].sort();
+  const hostsTotal = hosts.length || (isAllScansMode ? scans.reduce((n, s) => n + s.hosts_count, 0) : currentScan?.hosts_count || 0);
+  const isLoadingHeavy = isLoadingDetails || isLoadingAllDetails;
 
   const orderedScans = [...scans].sort((a, b) => {
-    const ta = new Date(a.started_at || 0).getTime();
-    const tb = new Date(b.started_at || 0).getTime();
-    return tb - ta;
+    // A queued scan has no start time yet: it is the newest
+    const ta = a.started_at ? new Date(a.started_at).getTime() : Infinity;
+    const tb = b.started_at ? new Date(b.started_at).getTime() : Infinity;
+    return tb === ta ? Number(b.id) - Number(a.id) : tb - ta;
   });
 
   if (showAllScansHistory) {
@@ -414,6 +529,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                 value={historySearch}
                 onChange={(e) => setHistorySearch(e.target.value)}
                 placeholder={L('Filter by name, IP, org...', 'Filtra per nome, IP, org...')}
+                aria-label={L('Filter scans', 'Filtra scansioni')}
                 className="input-industrial pl-8 pr-3 py-1.5 text-xs w-56"
               />
             </div>
@@ -451,10 +567,10 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                     return (
                       <tr
                         key={s.id}
-                        onClick={() => {
-                          onSelectScan(s.id);
+                        {...clickable(() => {
+                          selectScan(s.id);
                           setShowAllScansHistory(false);
-                        }}
+                        })}
                         className={`cursor-pointer transition-colors hover:bg-subtle/60 ${isSelected ? 'row-selected-theme' : ''}`}
                       >
                         <td className="py-3 px-4">
@@ -465,9 +581,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                                 {L('SELECTED', 'SELEZIONATA')}
                               </span>
                             )}
-                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-subtle border border-theme text-theme-secondary">
-                              {s.status.toUpperCase()}
-                            </span>
+                            <ScanStatusPill scan={s} />
                           </div>
                           <div className="text-[11px] font-mono text-theme-accent mt-0.5 flex items-center space-x-1">
                             <Building2 className="w-3 h-3" />
@@ -518,6 +632,8 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                             }}
                             className="p-1.5 rounded hover:bg-subtle text-theme-secondary hover:text-theme-primary transition-colors"
                             title={L('Scan actions menu', 'Menu azioni scansione')}
+                            aria-label={L('Scan actions menu', 'Menu azioni scansione')}
+                            aria-haspopup="true"
                           >
                             <MoreVertical className="w-4 h-4" />
                           </button>
@@ -542,7 +658,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
               onClick={() => {
                 const targetScan = openRowMenu.scan;
                 setOpenRowMenu(null);
-                onSelectScan(targetScan.id);
+                selectScan(targetScan.id);
                 setShowAllScansHistory(false);
               }}
               className="w-full px-3 py-1.5 text-xs text-theme-primary hover:bg-hover flex items-center space-x-2 cursor-pointer"
@@ -550,18 +666,18 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
               <ExternalLink className="w-3.5 h-3.5 text-theme-accent" />
               <span>{L('Open details', 'Apri dettagli')}</span>
             </button>
-            <button
+            {canOperate && <button
               onClick={() => {
                 const targetScan = openRowMenu.scan;
                 setOpenRowMenu(null);
                 setScanToDelete(targetScan);
                 setIsDeleteModalOpen(true);
               }}
-              className="w-full px-3 py-1.5 text-xs text-red-400 hover:bg-red-950/40 flex items-center space-x-2 cursor-pointer"
+              className="w-full px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10 flex items-center space-x-2 cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>{L('Delete scan', 'Elimina scansione')}</span>
-            </button>
+            </button>}
           </div>
         )}
 
@@ -578,18 +694,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
               setIsDeleteModalOpen(false);
               setScanToDelete(null);
             }}
-            onConfirm={async () => {
-              const target = scanToDelete || currentScan;
-              if (!target) return;
-              setIsDeleting(true);
-              try {
-                await onDeleteScan(target.id);
-                setIsDeleteModalOpen(false);
-                setScanToDelete(null);
-              } finally {
-                setIsDeleting(false);
-              }
-            }}
+            onConfirm={confirmDelete}
           />
         )}
       </div>
@@ -612,7 +717,8 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
               <button
                 type="button"
                 onClick={() => setIsScanDropdownOpen((prev) => !prev)}
-                className="input-industrial px-2.5 py-1 text-left flex items-center justify-between gap-3 min-w-[260px] max-w-[430px]"
+                aria-expanded={isScanDropdownOpen}
+                className="input-industrial px-2.5 py-1 text-left flex items-center justify-between gap-3 w-[430px] max-w-[calc(100vw-3.5rem)]"
               >
                 <div className="min-w-0">
                   {isAllScansMode ? (
@@ -627,7 +733,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                   ) : currentScan ? (
                     <>
                       <div className="text-xs font-semibold text-theme-primary truncate">
-                        [{getOrgName(currentScan.org_id)}] {currentScan.name} ({currentScan.status.toUpperCase()})
+                        [{getOrgName(currentScan.org_id)}] {currentScan.name}
                       </div>
                       <div className="text-[10px] font-mono text-theme-muted truncate">
                         {formatScanDateTime(currentScan.started_at)}
@@ -641,12 +747,12 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
               </button>
 
               {isScanDropdownOpen && (
-                <div className="absolute left-0 top-full mt-1 z-40 w-[340px] sm:w-[430px] max-h-80 overflow-y-auto card-industrial border border-theme shadow-xl divide-y divide-theme/40">
+                <div className="absolute left-0 top-full mt-1 z-40 w-[430px] max-w-[calc(100vw-3.5rem)] max-h-80 overflow-y-auto card-industrial border border-theme shadow-xl divide-y divide-theme/40">
                   {scans.length > 1 && (
                     <button
                       type="button"
                       onClick={() => {
-                        onSelectScan('ALL');
+                        selectScan('ALL');
                         setIsScanDropdownOpen(false);
                       }}
                       className={`w-full px-3 py-2 text-left hover:bg-subtle transition-colors ${isAllScansMode ? 'row-selected-theme' : ''}`}
@@ -671,7 +777,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                         key={s.id}
                         type="button"
                         onClick={() => {
-                          onSelectScan(s.id);
+                          selectScan(s.id);
                           setIsScanDropdownOpen(false);
                         }}
                         className={`w-full px-3 py-2 text-left hover:bg-subtle transition-colors ${active ? 'row-selected-theme' : ''}`}
@@ -686,9 +792,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                                 {L('ACTIVE', 'ATTIVA')}
                               </span>
                             )}
-                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-subtle border border-theme text-theme-secondary shrink-0">
-                              {s.status.toUpperCase()}
-                            </span>
+                            <ScanStatusPill scan={s} />
                           </div>
                         </div>
                         <div className="text-[10px] font-mono text-theme-muted mt-0.5 truncate">
@@ -710,10 +814,12 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
 
             {currentScan?.agent_name && (
               <span className="inline-flex items-center space-x-1 px-2 py-0.5 rounded bg-cyan-950/40 border border-cyan-800 text-[11px] font-mono font-semibold text-cyan-300">
-                <Radio className="w-3 h-3 text-cyan-400 animate-pulse" />
-                <span>Probe: {currentScan.agent_name}</span>
+                <Radio className="w-3 h-3 text-cyan-400" />
+                <span>{L('Probe:', 'Sonda:')} {currentScan.agent_name}</span>
               </span>
             )}
+
+            {currentScan && <ScanStatusPill scan={currentScan} />}
 
             <button
               type="button"
@@ -736,19 +842,19 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
               <span>•</span>
               <span>{L('Total findings:', 'Finding totali:')} <strong className="text-theme-primary">{findings.length}</strong></span>
               <span>•</span>
-              <span>{L('Mapped hosts:', 'Host mappati:')} <strong className="text-theme-primary">{hosts.length}</strong></span>
+              <span>{L('Mapped hosts:', 'Host mappati:')} <strong className="text-theme-primary">{hostsTotal}</strong></span>
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-2 text-xs text-theme-secondary font-mono">
               <span>{L('Organization:', 'Organizzazione:')} <strong className="text-theme-accent">{getOrgName(currentScan?.org_id)}</strong></span>
               <span>•</span>
-              <span>Target: <strong className="text-theme-primary">{currentScan?.targets}</strong></span>
+              <span>Target: <strong className="text-theme-primary break-all">{currentScan?.targets}</strong></span>
               <span>•</span>
               <span>{L('Profile:', 'Profilo:')} {currentScan?.scan_type}</span>
               <span>•</span>
               <span className="flex items-center space-x-1">
                 <Clock className="w-3 h-3 text-theme-muted" />
-                <span>{new Date(currentScan?.started_at || '').toLocaleTimeString(locale)}</span>
+                <span>{currentScan?.started_at ? formatScanDateTime(currentScan.started_at) : L('Not started yet', 'Non ancora avviata')}</span>
               </span>
             </div>
           )}
@@ -757,13 +863,13 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
         {/* Scan Actions */}
         <div className="flex flex-wrap items-center gap-2">
           {(isAllScansMode || currentScan) && scans.length > 0 && (
-            <div className="flex items-center rounded border border-theme-border bg-theme-surface/70 p-0.5">
-              {(['csv', 'txt', 'pdf'] as const).map((fmt) => (
+            <div className="flex flex-wrap items-center rounded border border-theme bg-panel/70 p-0.5">
+              {(['csv', 'txt', 'pdf', 'json', 'sarif'] as const).map((fmt) => (
                 <button
                   key={fmt}
                   onClick={() => handleExportScan(fmt)}
                   disabled={exportingFormat !== null}
-                  className="px-2 py-1 text-[11px] font-mono font-semibold text-theme-secondary hover:text-theme-primary hover:bg-theme-elevated rounded flex items-center space-x-1 transition-colors disabled:opacity-50"
+                  className="px-2 py-1 text-[11px] font-mono font-semibold text-theme-secondary hover:text-theme-primary hover:bg-hover rounded flex items-center space-x-1 transition-colors disabled:opacity-50"
                   title={`${L('Export results as', 'Esporta risultati in formato')} ${fmt.toUpperCase()}`}
                 >
                   {exportingFormat === fmt ? (
@@ -777,17 +883,18 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
             </div>
           )}
 
-          {(currentScan?.status === 'running' || currentScan?.status === 'queued') && (
+          {canOperate && currentScan && isActiveScan(currentScan) && (
             <button
-              onClick={() => onStopScan(currentScan.id)}
-              className="px-3 py-1.5 rounded text-xs font-semibold bg-red-950/60 text-red-300 border border-red-800 hover:bg-red-900 flex items-center space-x-1"
+              onClick={handleStop}
+              disabled={isStopping}
+              className="disabled:opacity-50 px-3 py-1.5 rounded text-xs font-semibold bg-red-950/60 text-red-300 border border-red-800 hover:bg-red-900 flex items-center space-x-1"
             >
-              <StopCircle className="w-3.5 h-3.5" />
+              {isStopping ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <StopCircle className="w-3.5 h-3.5" />}
               <span>{L('Stop', 'Interrompi')}</span>
             </button>
           )}
 
-          {currentScan && (
+          {canOperate && currentScan && (
             <button
               onClick={() => setIsDeleteModalOpen(true)}
               className="btn-secondary px-3 py-1.5 text-xs font-semibold text-theme-muted hover:text-red-400 flex items-center space-x-1"
@@ -798,7 +905,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
             </button>
           )}
 
-          {(currentScan || scans[0]) && (
+          {canOperate && (currentScan || scans[0]) && (
             <button
               onClick={() => onAnalyzeWithAI((currentScan || scans[0]).id)}
               className="btn-primary px-3 py-1.5 text-xs font-semibold flex items-center space-x-1.5"
@@ -811,7 +918,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
       </div>
 
       {/* Progress Bar (if running or queued) */}
-      {(currentScan?.status === 'running' || currentScan?.status === 'queued') && (
+      {currentScan && isActiveScan(currentScan) && (
         <div className={`p-3 rounded border space-y-1 ${
           currentScan.status === 'queued'
             ? 'border-cyan-500/40 bg-cyan-950/10'
@@ -825,16 +932,20 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                 currentScan.status === 'queued' ? 'bg-cyan-400' : 'bg-amber-400'
               }`} />
               <span>
-                {currentScan.status === 'queued'
-                  ? L('QUEUED — WAITING FOR REMOTE PROBE...', 'IN CODA — IN ATTESA DELLA SONDA REMOTA...')
+                {currentScan.status !== 'running'
+                  ? (currentScan.agent_id
+                      ? L('QUEUED — WAITING FOR REMOTE PROBE...', 'IN CODA — IN ATTESA DELLA SONDA REMOTA...')
+                      : L('QUEUED — WAITING TO START...', "IN CODA — IN ATTESA DELL'AVVIO..."))
+                  : currentScan.agent_id
+                  ? L('SCAN IN PROGRESS ON THE PROBE...', 'SCANSIONE IN CORSO SULLA SONDA...')
                   : L('SCAN IN PROGRESS ON SERVER...', 'SCANSIONE IN CORSO SUL SERVER...')}
               </span>
             </span>
-            <span className={`font-bold tabular-nums ${
+            <span className={`font-bold tabular-nums shrink-0 ml-3 ${
               currentScan.status === 'queued' ? 'text-cyan-300' : 'text-amber-300'
             }`}>{currentScan.progress}%</span>
           </div>
-          <div className={`w-full bg-panel rounded-full h-1.5 overflow-hidden border ${
+          <div role="progressbar" aria-label={L('Scan progress', 'Avanzamento scansione')} aria-valuenow={currentScan.progress} aria-valuemin={0} aria-valuemax={100} className={`w-full bg-panel rounded-full h-1.5 overflow-hidden border ${
             currentScan.status === 'queued' ? 'border-cyan-500/30' : 'border-amber-500/30'
           }`}>
             <div
@@ -844,49 +955,54 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
               style={{ width: `${currentScan.progress}%` }}
             />
           </div>
+          {currentScan.current_task && (
+            <div className="text-[11px] font-mono text-theme-secondary break-words" aria-live="polite">{currentScan.current_task}</div>
+          )}
+        </div>
+      )}
+
+      {currentScan && <EngineOutcomePanel key={currentScan.id} scan={currentScan} />}
+
+      {detailsError && (
+        <div role="alert" className="p-3 rounded border border-red-500/40 bg-red-950/20 text-xs text-red-400">
+          {detailsError}
         </div>
       )}
 
       {/* Tabs */}
-      <div className="flex items-center space-x-1 border-b border-theme pb-1 text-xs">
-        <button
-          onClick={() => setActiveTab('findings')}
-          className={`px-3 py-1.5 rounded text-xs font-semibold border transition ${
-            activeTab === 'findings' ? 'border-theme-accent bg-subtle text-theme-primary' : 'border-transparent text-theme-muted hover:text-theme-primary'
-          }`}
-        >
-          {L('Discovered Vulnerabilities', 'Vulnerabilità Rilevate')} ({findings.length})
-        </button>
-        <button
-          onClick={() => setActiveTab('hosts')}
-          className={`px-3 py-1.5 rounded text-xs font-semibold border transition ${
-            activeTab === 'hosts' ? 'border-theme-accent bg-subtle text-theme-primary' : 'border-transparent text-theme-muted hover:text-theme-primary'
-          }`}
-        >
-          {L('Hosts & Ports', 'Host & Porte')} ({hosts.length})
-        </button>
-        {currentScan?.recon && (
+      <div role="tablist" className="flex items-center space-x-1 border-b border-theme pb-1 text-xs overflow-x-auto">
+        {([
+          { id: 'findings', label: `${L('Discovered Vulnerabilities', 'Vulnerabilità Rilevate')} (${findings.length})` },
+          { id: 'hosts', label: `${L('Hosts & Ports', 'Host & Porte')} (${hostsTotal})` },
+          ...(currentScan ? [{ id: 'changes', label: L('Changes', 'Variazioni') }] : []),
+          ...(currentScan?.recon
+            ? [{
+                id: 'recon',
+                label: `${L('Recon / Surface & Tech', 'Recon / Superficie & Tech')} (${currentScan.recon.tech_stack?.length ?? 0} tech • ${currentScan.recon.external_osint?.length ?? 0} OSINT • ${currentScan.recon.total_subdomains ?? 0}/${currentScan.recon.directories?.length ?? 0})`,
+              }]
+            : []),
+          { id: 'logs', label: `${L('Live Console & Engine Logs', 'Console Live & Log Motori')}${displayLogs.length ? ` (${displayLogs.length})` : ''}` },
+        ] as { id: ExplorerTab; label: string }[]).map((t) => (
           <button
-            onClick={() => setActiveTab('recon')}
-            className={`px-3 py-1.5 rounded text-xs font-semibold border transition ${
-              activeTab === 'recon' ? 'border-theme-accent bg-subtle text-theme-primary' : 'border-transparent text-theme-muted hover:text-theme-primary'
+            key={t.id}
+            role="tab"
+            aria-selected={tab === t.id}
+            onClick={() => setActiveTab(t.id)}
+            className={`px-3 py-1.5 rounded text-xs font-semibold border transition whitespace-nowrap shrink-0 ${
+              tab === t.id ? 'border-theme-accent bg-subtle text-theme-primary' : 'border-transparent text-theme-muted hover:text-theme-primary'
             }`}
           >
-            {L('Recon / Surface & Tech', 'Recon / Superficie & Tech')} ({currentScan.recon.tech_stack?.length ?? 0} {L('tech', 'tech')} • {currentScan.recon.external_osint?.length ?? 0} OSINT • {currentScan.recon.total_subdomains ?? 0}/{currentScan.recon.directories?.length ?? 0})
+            {t.label}
           </button>
-        )}
-        <button
-          onClick={() => setActiveTab('logs')}
-          className={`px-3 py-1.5 rounded text-xs font-semibold border transition ${
-            activeTab === 'logs' ? 'border-theme-accent bg-subtle text-theme-primary' : 'border-transparent text-theme-muted hover:text-theme-primary'
-          }`}
-        >
-          {L('Live Console & Engine Logs', 'Console Live & Log Motori')} ({displayLogs.length})
-        </button>
+        ))}
       </div>
 
+      {tab === 'changes' && currentScan && (
+        <ScanChanges scan={currentScan} scans={scans} severityBadge={getSeverityBadge} onInspect={setInspectingFinding} />
+      )}
+
       {/* TAB 1: FINDINGS */}
-      {activeTab === 'findings' && (
+      {tab === 'findings' && (
         <div className="space-y-3">
           {/* Filters Bar */}
           <div className="card-industrial p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -898,6 +1014,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder={L('Filter vulnerabilities, company, host, CVE or service...', 'Filtra vulnerabilità, azienda, host, CVE o servizio...')}
+                  aria-label={L('Filter vulnerabilities', 'Filtra vulnerabilità')}
                   className="input-industrial w-full pl-8 pr-2.5 py-1 text-xs"
                 />
               </div>
@@ -905,6 +1022,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
               {organizations.length > 0 && (
                 <select
                   value={selectedOrgFilter}
+                aria-label={L('Organization', 'Organizzazione')}
                   onChange={(e) => setSelectedOrgFilter(e.target.value)}
                   className="input-industrial px-2 py-1 text-xs font-semibold"
                 >
@@ -919,6 +1037,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
 
               <select
                 value={selectedSeverity}
+                aria-label={L('Severity', 'Severità')}
                 onChange={(e) => setSelectedSeverity(e.target.value)}
                 className="input-industrial px-2 py-1 text-xs"
               >
@@ -933,26 +1052,30 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
 
               <select
                 value={selectedEngine}
+                aria-label={L('Engine', 'Motore')}
                 onChange={(e) => setSelectedEngine(e.target.value)}
                 className="input-industrial px-2 py-1 text-xs"
               >
                 <option value="all" className="bg-panel text-theme-primary">{L('All Engines', 'Tutti i Motori')}</option>
-                <option value="nmap" className="bg-panel text-theme-primary">Nmap NSE</option>
-                <option value="nuclei" className="bg-panel text-theme-primary">Nuclei</option>
-                <option value="zap" className="bg-panel text-theme-primary">OWASP ZAP</option>
-                <option value="subraptor" className="bg-panel text-theme-primary">SubRaptor</option>
-                <option value="httpx" className="bg-panel text-theme-primary">PD httpx</option>
-                <option value="subzy" className="bg-panel text-theme-primary">Subzy Takeover</option>
-                <option value="dns_zone" className="bg-panel text-theme-primary">DNS Zone AXFR</option>
-                <option value="feroxbuster" className="bg-panel text-theme-primary">Feroxbuster</option>
-                <option value="native_web" className="bg-panel text-theme-primary">Native Web</option>
-                <option value="native_net" className="bg-panel text-theme-primary">Native Net</option>
+                {engineOptions.map((id) => (
+                  <option key={id} value={id} className="bg-panel text-theme-primary">{engineLabel(id)}</option>
+                ))}
               </select>
             </div>
 
-            {selectedFindingIds.length > 0 && (currentScan || scans[0]) && (
+            <select
+              value={selectedStatus}
+              aria-label={L('Status', 'Stato')}
+              onChange={(e) => setSelectedStatus(e.target.value)}
+              className="input-industrial px-2 py-1 text-xs"
+            >
+              <option value="all">{L('All Statuses', 'Tutti gli Stati')}</option>
+              {findingStatusOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+            </select>
+
+            {canOperate && selectedFindingIds.length > 0 && (
               <button
-                onClick={() => onAnalyzeWithAI((currentScan || scans[0]).id, selectedFindingIds)}
+                onClick={analyzeSelected}
                 className="btn-primary px-3 py-1 text-xs font-semibold flex items-center space-x-1"
               >
                 <Sparkles className="w-3 h-3 fill-current" />
@@ -969,14 +1092,9 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                   <th className="p-2.5 w-8">
                     <input
                       type="checkbox"
-                      checked={selectedFindingIds.length > 0 && selectedFindingIds.length === filteredFindings.length}
-                      onChange={() => {
-                        if (selectedFindingIds.length === filteredFindings.length) {
-                          setSelectedFindingIds([]);
-                        } else {
-                          setSelectedFindingIds(filteredFindings.map((f) => f.id));
-                        }
-                      }}
+                      aria-label={L('Select all visible findings', 'Seleziona tutti i finding visibili')}
+                      checked={allVisibleSelected}
+                      onChange={() => setSelectedFindingIds(allVisibleSelected ? [] : filteredFindings.map((f) => f.id))}
                       className="rounded"
                     />
                   </th>
@@ -1000,7 +1118,9 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                 ) : filteredFindings.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="p-8 text-center text-theme-muted">
-                      {currentScan?.status === 'running' ? (
+                      {detailsError ? (
+                        <span>{L('Findings not available: loading failed.', 'Finding non disponibili: caricamento non riuscito.')}</span>
+                      ) : currentScan?.status === 'running' ? (
                         <div className="flex flex-col items-center space-y-2">
                           <Loader2 className="w-5 h-5 animate-spin text-amber-400" />
                           <span className="text-amber-400 font-semibold">
@@ -1011,7 +1131,13 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                           </span>
                         </div>
                       ) : (
-                        <span>{L('No vulnerabilities match the current filters.', 'Nessuna vulnerabilità corrispondente ai filtri impostati.')}</span>
+                        <span>
+                          {findings.length > 0
+                            ? L('No vulnerabilities match the current filters.', 'Nessuna vulnerabilità corrispondente ai filtri impostati.')
+                            : currentScan && (currentScan.status !== 'completed' || currentScan.incomplete)
+                            ? L('No findings recorded, but the scan did not cover everything: see the engine outcome above.', "Nessun finding registrato, ma la scansione non ha coperto tutto: vedi l'esito dei motori qui sopra.")
+                            : L('No vulnerabilities found by the engines that ran.', 'Nessuna vulnerabilità trovata dai motori eseguiti.')}
+                        </span>
                       )}
                     </td>
                   </tr>
@@ -1020,11 +1146,12 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                     <tr
                       key={finding.id}
                       className="hover:bg-subtle cursor-pointer transition-colors"
-                      onClick={() => setInspectingFinding(finding)}
+                      {...clickable(() => setInspectingFinding(finding))}
                     >
                       <td className="p-2.5" onClick={(e) => e.stopPropagation()}>
                         <input
                           type="checkbox"
+                          aria-label={`${L('Select', 'Seleziona')}: ${finding.title}`}
                           checked={selectedFindingIds.includes(finding.id)}
                           onChange={() => toggleSelectFinding(finding.id)}
                           className="rounded"
@@ -1045,7 +1172,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                         </span>
                       </td>
                       <td className="p-2.5 font-medium text-theme-primary">
-                        <div className="font-semibold">{finding.title}</div>
+                        <div className="font-semibold min-w-[180px]">{finding.title}</div>
                         {isAllScansMode && (
                           <div className="text-[10px] font-mono text-theme-muted mt-0.5">
                             {L('Session:', 'Sessione:')} {getScanName(finding.scan_id)}
@@ -1067,19 +1194,20 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                           <span className="text-theme-muted">:{finding.port}/{finding.protocol || 'tcp'}</span>
                         )}
                       </td>
-                      <td className="p-2.5 whitespace-nowrap font-mono text-[11px] text-theme-secondary uppercase">
-                        {finding.source_engine}
+                      <td className="p-2.5 whitespace-nowrap font-mono text-[11px] text-theme-secondary">
+                        {finding.source_engine.split('+').map(engineLabel).join(' + ')}
                       </td>
                       <td className="p-2.5 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                         <select
                           value={finding.status}
+                          disabled={!canOperate}
+                          aria-label={`${L('Status', 'Stato')}: ${finding.title}`}
                           onChange={(e) => handleUpdateStatus(finding.id, e.target.value as FindingStatus)}
                           className="input-industrial px-1.5 py-0.5 text-[11px] font-mono uppercase"
                         >
-                          <option value="open" className="bg-panel text-theme-primary">{L('Open', 'Aperto')}</option>
-                          <option value="in_progress" className="bg-panel text-theme-primary">{L('In Progress', 'In Corso')}</option>
-                          <option value="resolved" className="bg-panel text-theme-primary">{L('Resolved', 'Risolto')}</option>
-                          <option value="false_positive" className="bg-panel text-theme-primary">{L('False Pos.', 'Falso Pos.')}</option>
+                          {findingStatusOptions.map((o) => (
+                            <option key={o.value} value={o.value} className="bg-panel text-theme-primary">{o.label}</option>
+                          ))}
                         </select>
                       </td>
                       <td className="p-2.5 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
@@ -1100,15 +1228,20 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
       )}
 
       {/* TAB 2: HOSTS */}
-      {activeTab === 'hosts' && (
+      {tab === 'hosts' && (
         <div className="card-industrial p-4 space-y-3">
           <h2 className="text-xs font-bold uppercase tracking-wider text-theme-secondary">
-            {L('Host Topology & Detected Port Mapping', 'Topologia Host e Mappatura Porte Rilevate')} ({hosts.length})
+            {L('Host Topology & Detected Port Mapping', 'Topologia Host e Mappatura Porte Rilevate')} ({hostsTotal})
           </h2>
+          {hosts.length === 0 && (
+            <p className="py-6 text-center text-xs text-theme-muted">
+              {isLoadingHeavy ? <Loader2 className="w-5 h-5 animate-spin mx-auto" /> : L('No hosts recorded.', 'Nessun host registrato.')}
+            </p>
+          )}
 
           <div className="space-y-3">
             {hosts.map((host, idx) => (
-              <div key={`${host.ip}-${host.org_id || idx}`} className="p-3 rounded border border-theme bg-subtle space-y-2">
+              <div key={`${host.ip}-${idx}`} className="p-3 rounded border border-theme bg-subtle space-y-2">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs">
                   <div className="flex flex-wrap items-center gap-2 font-mono">
                     <Server className="w-4 h-4 text-theme-accent shrink-0" />
@@ -1140,7 +1273,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                         {port.port}/{port.protocol}
                       </div>
                       <div className="text-[10px] text-theme-secondary truncate">
-                        {port.service || 'tcp'} {port.version ? `(${port.version})` : ''}
+                        {port.service || L('unknown service', 'servizio sconosciuto')} {port.version ? `(${port.version})` : ''}
                       </div>
                     </div>
                   ))}
@@ -1152,7 +1285,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
       )}
 
       {/* TAB 3: RECON / SURFACE */}
-      {activeTab === 'recon' && currentScan?.recon && (
+      {tab === 'recon' && currentScan?.recon && (
         <div className="space-y-4">
           {/* Recon KPI Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
@@ -1232,14 +1365,14 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                         <div className="flex items-center justify-between font-mono font-bold">
                           <span className="text-theme-primary">{z.domain}</span>
                           <span className={z.axfr_vulnerable ? 'text-red-400' : 'text-emerald-400'}>
-                            AXFR: {z.axfr_vulnerable ? `OPEN (${z.axfr_records_count})` : 'Closed'}
+                            AXFR: {z.axfr_vulnerable ? `${L('OPEN', 'APERTO')} (${z.axfr_records_count})` : L('Closed', 'Chiuso')}
                           </span>
                         </div>
                         <div className="text-[11px] font-mono text-theme-muted flex flex-wrap gap-3">
-                          <span>Wildcard: {z.wildcard_dns ? 'Yes' : 'No'}</span>
-                          <span>SPF: {z.has_spf ? 'OK' : 'Missing'}</span>
-                          <span>DMARC: {z.has_dmarc ? 'OK' : 'Missing'}</span>
-                          <span>CAA: {z.has_caa ? 'OK' : 'Missing'}</span>
+                          <span>Wildcard: {z.wildcard_dns ? L('Yes', 'Sì') : 'No'}</span>
+                          <span>SPF: {z.has_spf ? 'OK' : L('Missing', 'Assente')}</span>
+                          <span>DMARC: {z.has_dmarc ? 'OK' : L('Missing', 'Assente')}</span>
+                          <span>CAA: {z.has_caa ? 'OK' : L('Missing', 'Assente')}</span>
                         </div>
                       </div>
                     ))}
@@ -1260,8 +1393,8 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                   <thead className="border-b border-theme text-[11px] font-mono text-theme-muted">
                     <tr>
                       <th className="py-1.5 pr-3">URL</th>
-                      <th className="py-1.5 pr-3">Status</th>
-                      <th className="py-1.5 pr-3">Title</th>
+                      <th className="py-1.5 pr-3">{L('Status', 'Stato')}</th>
+                      <th className="py-1.5 pr-3">{L('Title', 'Titolo')}</th>
                       <th className="py-1.5 pr-3">Tech Stack</th>
                       <th className="py-1.5">CNAME / IP</th>
                     </tr>
@@ -1296,9 +1429,9 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-theme text-[11px] font-mono text-theme-muted">
                     <tr>
-                      <th className="py-1.5 pr-3">Status</th>
+                      <th className="py-1.5 pr-3">{L('Status', 'Stato')}</th>
                       <th className="py-1.5 pr-3">URL / Path</th>
-                      <th className="py-1.5 pr-3">Size</th>
+                      <th className="py-1.5 pr-3">{L('Size', 'Dimensione')}</th>
                       <th className="py-1.5">Content-Type</th>
                     </tr>
                   </thead>
@@ -1403,7 +1536,10 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                         <td className="py-1.5 font-mono text-[11px]">
                           {(ci.poc_urls && ci.poc_urls.length > 0) ? (
                             <div className="flex flex-col space-y-0.5">
-                              {ci.poc_urls.slice(0, 3).map((u, idx) => (
+                              {/* The links come from an external feed: only https ones become clickable */}
+                              {ci.poc_urls.slice(0, 3).map((u, idx) => !/^https:\/\//i.test(u) ? (
+                                <span key={idx} className="text-theme-secondary break-all">{u}</span>
+                              ) : (
                                 <a
                                   key={idx}
                                   href={u}
@@ -1510,20 +1646,33 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
       )}
 
       {/* TAB 3: LOGS */}
-      {activeTab === 'logs' && (
+      {tab === 'logs' && (
         <div className="card-industrial p-4 space-y-2 font-mono">
           <div className="flex items-center justify-between text-xs text-theme-muted border-b border-theme-subtle pb-2">
             <span className="flex items-center space-x-1.5">
               <Terminal className="w-3.5 h-3.5 text-theme-accent" />
               <span>{L('URIELSCAN LIVE EXECUTION TERMINAL', 'TERMINALE DI ESECUZIONE LIVE URIELSCAN')}</span>
             </span>
-            <span className="text-[10px]">{L('Auto-scroll enabled', 'Auto-scroll abilitato')}</span>
+            {isLive && <span className="text-[10px]">{L('Follows the output while you are at the bottom', "Segue l'output finché sei in fondo")}</span>}
           </div>
-          <div className="p-3 rounded bg-canvas border border-theme max-h-96 overflow-y-auto space-y-1 text-xs">
+          <div
+            ref={consoleRef}
+            tabIndex={0}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              followLogsRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+            }}
+            className="p-3 rounded bg-canvas border border-theme max-h-96 overflow-y-auto space-y-1 text-xs"
+          >
+            {displayLogs.length === 0 && (
+              <div className="text-theme-muted">
+                {isLoadingHeavy ? L('Loading logs...', 'Caricamento log...') : L('No log lines recorded.', 'Nessuna riga di log registrata.')}
+              </div>
+            )}
             {displayLogs.map((line, idx) => (
               <div key={idx} className="text-theme-secondary leading-relaxed">
                 <span className="text-theme-muted mr-2">[{idx + 1}]</span>
-                <span>{line}</span>
+                <span className="break-words">{line}</span>
               </div>
             ))}
           </div>
@@ -1532,7 +1681,16 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
 
       {/* INSPECTION DRAWER */}
       {inspectingFinding && (
-        <div className="fixed inset-y-0 right-0 z-50 w-full max-w-xl bg-panel border-l border-theme p-6 overflow-y-auto shadow-2xl animate-in slide-in-from-right duration-200">
+        <div className="fixed inset-0 z-40 bg-black/40" onClick={() => setInspectingFinding(null)} aria-hidden="true" />
+      )}
+      {inspectingFinding && (
+        <div
+          ref={drawerRef}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="finding-drawer-title"
+          tabIndex={-1}
+          className="fixed inset-y-0 right-0 z-50 w-full max-w-xl bg-panel border-l border-theme p-4 sm:p-6 overflow-y-auto shadow-2xl animate-in slide-in-from-right duration-200">
           <div className="flex items-start justify-between gap-3 border-b border-theme-subtle pb-3 mb-4">
             <div>
               <div className="flex items-center space-x-2 text-xs font-mono mb-1">
@@ -1540,14 +1698,15 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                   {inspectingFinding.severity}
                 </span>
                 <span className="text-theme-muted font-bold">CVSS {inspectingFinding.cvss.toFixed(1)}</span>
-                <span className="text-theme-muted uppercase">{inspectingFinding.source_engine}</span>
+                <span className="text-theme-muted">{inspectingFinding.source_engine.split('+').map(engineLabel).join(' + ')}</span>
               </div>
-              <h2 className="text-sm font-bold text-theme-primary tracking-tight">
+              <h2 id="finding-drawer-title" className="text-sm font-bold text-theme-primary tracking-tight break-words">
                 {inspectingFinding.title}
               </h2>
             </div>
             <button
               onClick={() => setInspectingFinding(null)}
+              aria-label={L('Close', 'Chiudi')}
               className="btn-secondary p-1 text-theme-muted hover:text-theme-primary"
             >
               <X className="w-4 h-4" />
@@ -1561,11 +1720,27 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
               <div>{L('Scan Session:', 'Sessione Scansione:')} <strong className="text-theme-primary">{getScanName(inspectingFinding.scan_id)}</strong></div>
               <div>Host: <strong className="text-theme-primary">{inspectingFinding.host}</strong></div>
               {inspectingFinding.port && (
-                <div>{L('Port:', 'Porta:')} <strong className="text-theme-primary">{inspectingFinding.port}/{inspectingFinding.protocol || 'tcp'}</strong> ({inspectingFinding.service})</div>
+                <div>{L('Port:', 'Porta:')} <strong className="text-theme-primary">{inspectingFinding.port}/{inspectingFinding.protocol || 'tcp'}</strong>{inspectingFinding.service ? ` (${inspectingFinding.service})` : ''}</div>
+              )}
+              {inspectingFinding.first_seen_at && (
+                <div>{L('First seen:', 'Rilevato la prima volta:')} <strong className="text-theme-primary">{formatDateTime(inspectingFinding.first_seen_at, locale, '')}</strong></div>
               )}
               {inspectingFinding.cve_ids.length > 0 && (
                 <div>CVE: <strong className="text-theme-accent">{inspectingFinding.cve_ids.join(', ')}</strong></div>
               )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label htmlFor="drawer-status" className="font-bold text-theme-secondary">{L('Status', 'Stato')}</label>
+              <select
+                id="drawer-status"
+                value={inspectingFinding.status}
+                disabled={!canOperate}
+                onChange={(e) => handleUpdateStatus(inspectingFinding.id, e.target.value as FindingStatus)}
+                className="input-industrial px-2 py-1"
+              >
+                {findingStatusOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+              </select>
             </div>
 
             {/* Description */}
@@ -1573,7 +1748,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
               <h3 className="font-bold text-theme-secondary uppercase tracking-wider text-[11px] mb-1">
                 {L('Technical Description', 'Descrizione Tecnica')}
               </h3>
-              <p className="text-theme-primary leading-relaxed">
+              <p className="text-theme-primary leading-relaxed whitespace-pre-line break-words">
                 {inspectingFinding.description}
               </p>
             </div>
@@ -1631,7 +1806,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
                   </p>
                 </div>
               </div>
-            ) : (
+            ) : canOperate && (
               <div>
                 <button
                   onClick={() => handleSingleFindingAI(inspectingFinding)}
@@ -1660,18 +1835,7 @@ export const ScansExplorer: React.FC<ScansExplorerProps> = ({
             setIsDeleteModalOpen(false);
             setScanToDelete(null);
           }}
-          onConfirm={async () => {
-            const target = scanToDelete || currentScan;
-            if (!target) return;
-            setIsDeleting(true);
-            try {
-              await onDeleteScan(target.id);
-              setIsDeleteModalOpen(false);
-              setScanToDelete(null);
-            } finally {
-              setIsDeleting(false);
-            }
-          }}
+          onConfirm={confirmDelete}
         />
       )}
     </div>

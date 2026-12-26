@@ -1,6 +1,6 @@
 import re
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 SEVERITY_RANK: Dict[str, int] = {
     "critical": 0,
@@ -62,6 +62,12 @@ _SIGNATURE_RULES: List[Tuple[str, Tuple[str, ...]]] = [
     ("path_traversal", ("path traversal", "directory traversal", "cwe-22")),
 ]
 
+# One vulnerable parameter is not another: these stay separate per URL path
+_PER_LOCATION_SIGNATURES = {"sql_injection", "xss", "open_redirect", "path_traversal", "csrf_missing"}
+_URL_RE = re.compile(r"https?://[^\s|;\"'<>]+", re.IGNORECASE)
+_PARAM_RE = re.compile(r"\bparam(?:eter)?\s*[:=]\s*([\w\[\].-]+)", re.IGNORECASE)
+_MAX_EVIDENCE = 20_000
+
 
 def _norm_severity(sev: Any) -> str:
     s = str(sev or "info").strip().lower()
@@ -77,10 +83,13 @@ def _norm_host_and_port(finding: Dict[str, Any]) -> Tuple[str, int]:
         port = 0
 
     if raw_host.startswith(("http://", "https://")):
-        parsed = urllib.parse.urlparse(raw_host)
-        raw_host = (parsed.hostname or raw_host).lower()
-        if not port:
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            parsed = urllib.parse.urlparse(raw_host)
+            raw_host = (parsed.hostname or raw_host).lower()
+            if not port:
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            pass  # malformed URL from a scanned host: keep it as text, never fail the scan
     else:
         if "/" in raw_host:
             raw_host = raw_host.split("/", 1)[0]
@@ -108,41 +117,51 @@ def _norm_host_and_port(finding: Dict[str, Any]) -> Tuple[str, int]:
 
 
 def _extract_cves(finding: Dict[str, Any]) -> List[str]:
-    blob = " ".join([
-        str(finding.get("cve_ids") or ""),
-        str(finding.get("title") or ""),
-        str(finding.get("description") or "")[:300],
-    ])
-    found = [c.upper() for c in _CVE_RE.findall(blob)]
-    return list(dict.fromkeys(found))
+    # The description is left out on purpose: a CVE it merely mentions is not the CVE of the finding
+    blob = f"{finding.get('cve_ids') or ''} {finding.get('title') or ''}"
+    return list(dict.fromkeys(c.upper() for c in _CVE_RE.findall(blob)))
 
 
 def _canonical_signature(finding: Dict[str, Any], cves: List[str]) -> str:
-    if cves:
-        return f"cve:{cves[0]}"
+    # Our own engines can state what a finding is instead of having it guessed from the title
+    if finding.get("signature"):
+        return str(finding["signature"])
 
     title = str(finding.get("title") or "")
-    cwe = str(finding.get("cwe_id") or "")
-    desc = str(finding.get("description") or "")[:120]
-    haystack = f"{title} {cwe} {desc}".lower()
+    haystack = title.lower()
+    cwes = set(_CWE_RE.findall(str(finding.get("cwe_id") or "")))
 
-    # Handle contextual keyword matching without false overlaps (e.g. .env vs server)
+    # Handle contextual keyword matching without false overlaps (e.g. .env vs server, CWE-79 vs CWE-798)
     for sig, keywords in _SIGNATURE_RULES:
         for kw in keywords:
-            if kw in (".git", ".env"):
+            if kw.startswith("cwe-"):
+                if kw[4:] in cwes:
+                    return sig
+            elif kw in (".git", ".env"):
                 if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", haystack):
                     return sig
-            elif kw == "xss":
-                if re.search(r"\bxss\b", haystack):
-                    return sig
-            elif kw == "cors":
-                if re.search(r"\bcors\b", haystack):
+            elif kw in ("xss", "cors", "xst", "sqli", "hsts"):
+                if re.search(rf"\b{kw}\b", haystack):
                     return sig
             elif kw in haystack:
                 return sig
 
-    norm_title = re.sub(r"[^a-z0-9]+", "", title.lower())
+    norm_title = re.sub(r"[^a-z0-9]+", "", re.sub(r"^\[[a-z]+\]\s*", "", title.lower()))
     return f"title:{norm_title or 'untitled'}"
+
+
+def _location(finding: Dict[str, Any]) -> str:
+    """URL path (and parameter) a finding refers to, or "" when it does not say."""
+    evidence = str(finding.get("evidence") or "")
+    match = _URL_RE.search(evidence)
+    if not match:
+        return ""
+    try:
+        path = urllib.parse.urlparse(match.group(0)).path or "/"
+    except ValueError:
+        return ""
+    param = _PARAM_RE.search(evidence)
+    return f"{path.rstrip('/') or '/'}?{param.group(1).lower() if param else ''}"
 
 
 def _split_engines(engine_str: Any) -> List[str]:
@@ -156,15 +175,22 @@ def _join_engines(engines: List[str]) -> str:
     return "+".join(unique)
 
 
+def _as_float(value: Any) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def sort_findings_by_severity(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Sorts findings strictly from Critical -> High -> Medium -> Low -> Info, then CVSS DESC."""
     return sorted(
         findings,
         key=lambda f: (
             SEVERITY_RANK.get(_norm_severity(f.get("severity")), 4),
-            -float(f.get("cvss") or 0.0),
+            -_as_float(f.get("cvss")),
             str(f.get("host") or "").lower(),
-            int(f.get("port") or 0),
+            _norm_host_and_port(f)[1],
             str(f.get("title") or "").lower(),
         ),
     )
@@ -180,32 +206,52 @@ def _format_evidence_with_engine(engine: str, evidence: str) -> str:
     return f"{tag} {ev}"
 
 
-def consolidate_findings(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def consolidate_findings(findings: List[Dict[str, Any]], aliases: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
     """
     Deduplicates and merges overlapping findings across ZAP, Nuclei, Nmap NSE, and Native engines,
     preserving highest severity/CVSS, union of CVEs, combined evidence, and sorted severity order.
+
+    aliases maps other names of an asset (its IP) to the name it is reported under.
     """
     merged: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
+    cve_index: Dict[Tuple[str, int], List[Tuple[Set[str], Tuple[str, int, str]]]] = {}
 
+    prepared = []
     for raw in findings:
         if not isinstance(raw, dict):
             continue
         f = dict(raw)
         host, port = _norm_host_and_port(f)
-        if not f.get("host"):
+        host = (aliases or {}).get(host, host)
+        cves = _extract_cves(f)
+        sig = _canonical_signature(f, cves)
+        where = _location(f) if sig in _PER_LOCATION_SIGNATURES else ""
+        prepared.append((f, host, port, cves, sig, where))
+    # Findings that name a URL first, so that vaguer ones about the same issue join them
+    prepared.sort(key=lambda item: item[4] in _PER_LOCATION_SIGNATURES and not item[5])
+
+    for f, host, port, cves, sig, where in prepared:
+        if host:
             f["host"] = host
         if not f.get("port") and port:
             f["port"] = port
 
-        cves = _extract_cves(f)
-        sig = _canonical_signature(f, cves)
-        key = (host, port, sig)
+        if cves:
+            cve_set = set(cves)
+            known = cve_index.setdefault((host, port), [])
+            key = next((k for seen, k in known if seen <= cve_set or cve_set <= seen), None)
+            if key is None:
+                key = (host, port, f"cve:{','.join(sorted(cve_set))}")
+            known.append((cve_set, key))
+        elif sig in _PER_LOCATION_SIGNATURES:
+            key = (host, port, f"{sig}@{where}")
+            if not where:
+                key = next((k for k in merged if k[:2] == (host, port) and k[2].startswith(f"{sig}@")), key)
+        else:
+            key = (host, port, sig)
 
         sev = _norm_severity(f.get("severity"))
-        try:
-            cvss = float(f.get("cvss") or 0.0)
-        except Exception:
-            cvss = 0.0
+        cvss = _as_float(f.get("cvss"))
         engines = _split_engines(f.get("source_engine"))
 
         if key not in merged:
@@ -218,11 +264,14 @@ def consolidate_findings(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
         cur = merged[key]
         cur_sev = _norm_severity(cur.get("severity"))
-        cur_cvss = float(cur.get("cvss") or 0.0)
+        cur_cvss = _as_float(cur.get("cvss"))
 
         # Promote severity/CVSS to highest detected across engines
         if SEVERITY_RANK.get(sev, 4) < SEVERITY_RANK.get(cur_sev, 4):
             cur["severity"] = sev
+            if f.get("signature") and f.get("title"):
+                # e.g. "Redis exposed" confirmed as "Redis without authentication"
+                cur["title"], cur["cwe_id"] = f["title"], f.get("cwe_id") or cur.get("cwe_id")
         if cvss > cur_cvss:
             cur["cvss"] = cvss
 
@@ -254,7 +303,7 @@ def consolidate_findings(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         if new_ev:
             cur_ev_tagged = _format_evidence_with_engine(_split_engines(cur.get("source_engine"))[0], cur_ev) if cur_ev and not cur_ev.startswith("[") else cur_ev
             new_ev_tagged = _format_evidence_with_engine(engines[0], new_ev)
-            if new_ev.lower() not in cur_ev.lower():
+            if new_ev.lower() not in cur_ev.lower() and len(cur_ev) < _MAX_EVIDENCE:
                 cur["evidence"] = f"{cur_ev_tagged}\n{new_ev_tagged}".strip() if cur_ev_tagged else new_ev_tagged
 
         # Merge engine attribution in canonical priority order

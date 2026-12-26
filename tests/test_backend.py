@@ -1,7 +1,9 @@
-import os
+import io
+import platform
+import socket
 import sys
 import time
-import tempfile
+import zipfile
 import pytest
 from pathlib import Path
 from fastapi.testclient import TestClient
@@ -11,15 +13,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-# Use an isolated temporary SQLite database for tests so production data/urielscan.db is never modified
-_TEST_DB_FILE = Path(tempfile.gettempdir()) / "urielscan_pytest_isolated.db"
-if _TEST_DB_FILE.exists():
-    try:
-        _TEST_DB_FILE.unlink()
-    except Exception:
-        pass
-os.environ["URIELSCAN_DB_PATH"] = str(_TEST_DB_FILE)
-
+# tests/conftest.py points the database to a throwaway file
 from backend.main import app
 from backend.database import init_db, seed_demo_data
 from backend.auth import generate_totp_code
@@ -41,6 +35,10 @@ class _AuthedClient:
             resp = self._inner.post("/api/auth/login", json={"username": "admin", "password": "admin"})
             assert resp.status_code == 200, resp.text
             self._token = resp.json()["token"]
+        elif self._inner.get("/api/auth/me", headers={"Authorization": f"Bearer {self._token}"}).status_code == 401:
+            # A password change ends every session: sign in again
+            self._token = None
+            return self._get_headers(extra_headers)
         merged = {"Authorization": f"Bearer {self._token}"}
         if extra_headers:
             merged.update(extra_headers)
@@ -196,13 +194,16 @@ def test_scan_lifecycle_and_loopback_scan():
     orgs = client.get("/api/organizations").json()
     org_id = orgs[0]["id"]
 
-    # Launch native network scan on 127.0.0.1 (scanning standard common ports without restricting to closed ports)
+    # Three listeners of our own: what else is open depends on the machine
+    listeners = [socket.create_server(("127.0.0.1", 0)) for _ in range(3)]
+    ports = [s.getsockname()[1] for s in listeners]
     scan_payload = {
         "org_id": org_id,
         "name": "Localhost Self-Audit Verification",
         "targets": "127.0.0.1",
         "scan_profile": "quick_discovery",
-        "engines": ["native_net"]
+        "engines": ["native_net"],
+        "config": {"ports": ",".join(map(str, ports))}
     }
     resp = client.post("/api/scans", json=scan_payload)
     assert resp.status_code == 201
@@ -226,9 +227,10 @@ def test_scan_lifecycle_and_loopback_scan():
     assert "summary" in details
     assert "hosts" in details
     assert len(details["hosts"]) >= 1
-    # Check open ports >= 3 on localhost (135, 445, 5040 etc.)
     open_ports = details["hosts"][0].get("ports", [])
-    assert len(open_ports) >= 3, f"Expected at least 3 open ports on 127.0.0.1, found {len(open_ports)}: {open_ports}"
+    for listener in listeners:
+        listener.close()
+    assert set(ports) <= {p["port"] for p in open_ports}, open_ports
 
     # Check findings >= 3
     findings_resp = client.get(f"/api/scans/{scan_id}/findings")
@@ -344,10 +346,10 @@ def test_schedules_crud_and_run_now():
 
 
 def test_auth_flow_and_2fa_totp():
-    from backend.auth import clear_login_failures, hash_password
+    from backend.auth import hash_password, reset_rate_limits
     from backend.database import update_user_password
 
-    clear_login_failures("testclient:admin")
+    reset_rate_limits()
 
     # 1. Invalid credentials -> 401
     bad_login = raw_client.post("/api/auth/login", json={"username": "admin", "password": "wrongpassword"})
@@ -436,7 +438,7 @@ def test_auth_flow_and_2fa_totp():
     assert disable_resp.status_code == 200
     assert disable_resp.json()["totp_enabled"] is False
 
-    # 12. Password minimum length >= 8 enforced + change works
+    # 12. Password minimum length enforced + change works
     short_pwd = raw_client.post("/api/auth/change-password", json={
         "current_password": "admin",
         "new_password": "short"
@@ -605,7 +607,7 @@ def test_remote_agent_workflow():
     assert job is not None
     assert job["id"] == scan_id
     assert job["status"] == "running"
-    assert "Picked up by remote probe" in job["current_task"]
+    assert client.get(f"/api/scans/{scan_id}").json()["current_task"].startswith("Picked up by remote probe")
 
     # 7. Probe streams progress
     prog_payload = {
@@ -785,7 +787,7 @@ def test_security_audit_regressions():
     s = client.get("/api/settings").json()
     assert s["ai_api_key"] == ""
     assert s["ai_api_key_configured"] is True
-    assert s["ai_api_key_masked"] == "sk-s...9999"
+    assert s["ai_api_key_masked"] == "...9999"
 
     # Explicit removal via DELETE /api/settings/ai-api-key and PUT clear_ai_api_key
     del_key = client.delete("/api/settings/ai-api-key")
@@ -806,6 +808,7 @@ def test_security_audit_regressions():
         {1: {"name": "Org"}},
     ).decode("utf-8")
     assert "'=HYPERLINK(" in csv_bytes
+    assert "badbanner" in csv_bytes
 
     docx_bytes = generate_docx_report(
         report_title="Audit",
@@ -838,7 +841,7 @@ def test_zap_engine_and_cross_engine_deduplication():
     from backend.scanners.deduplicator import consolidate_findings
 
     # 1. /api/system/status exposes zap engine metadata
-    status_data = raw_client.get("/api/system/status").json()
+    status_data = client.get("/api/system/status").json()
     assert "zap" in status_data["engines"]
 
     # 2. Parse ZAP API alerts & XML quickout cleanly
@@ -1166,6 +1169,7 @@ def test_probe_self_contained_installers():
             json={
                 "platform": "linux_sh",
                 "server_url": "https://uriel.example.test:8443",
+                "rotate": True,
             },
         )
         assert sh_resp.status_code == 200
@@ -1185,6 +1189,7 @@ def test_probe_self_contained_installers():
                 "platform": "windows_msi",
                 "server_url": "https://uriel.example.test:8443",
                 "insecure": True,
+                "rotate": True,
             },
         ).json()
         assert win_link["filename"].endswith(".msi")
@@ -1203,6 +1208,7 @@ def test_probe_self_contained_installers():
                 "platform": "linux_sh",
                 "server_url": "https://uriel.example.test:8443",
                 "insecure": False,
+                "token": win_link["token"],
             },
         ).json()
         assert lin_link["filename"].endswith(".sh")
@@ -1220,12 +1226,11 @@ def test_probe_self_contained_installers():
 
 
 def test_engine_auto_bootstrap_and_install_endpoints(tmp_path, monkeypatch):
-    import io, zipfile, platform
     from backend import main as main_mod
     from backend.scanners import nmap_engine, zap_engine, archive_utils
 
     # 1. /api/system/status exposes bootstrap structure
-    status_data = raw_client.get("/api/system/status").json()
+    status_data = client.get("/api/system/status").json()
     assert "bootstrap" in status_data
     assert "engines" in status_data["bootstrap"]
     for eng in ("nmap", "nuclei", "zap", "tor", "prowler"):
@@ -1394,7 +1399,8 @@ def test_tor_onion_routing_and_socks5_tunnel(monkeypatch):
                     except Exception:
                         pass
 
-                await asyncio.gather(_pipe(reader, upstream_writer), _pipe(up_r, writer))
+                pipes = {asyncio.ensure_future(_pipe(reader, upstream_writer)), asyncio.ensure_future(_pipe(up_r, writer))}
+                await asyncio.wait(pipes, return_when=asyncio.FIRST_COMPLETED)
             finally:
                 writer.close()
                 if upstream_writer:
@@ -1469,7 +1475,6 @@ def test_tor_onion_routing_and_socks5_tunnel(monkeypatch):
 
 def test_web_recon_subraptor_takeover_feroxbuster_and_wordlists(tmp_path, monkeypatch):
     import asyncio
-    import io
     import json
     import zipfile
     import backend.main as main_mod
@@ -1541,25 +1546,10 @@ def test_web_recon_subraptor_takeover_feroxbuster_and_wordlists(tmp_path, monkey
     }]), encoding="utf-8")
     monkeypatch.setattr(recon_engine, "SUBZY_FP_PATH", fp_file)
 
-    class _FakeResp:
-        def __init__(self, code: int, text: str):
-            self.status_code = code
-            self.text = text
-
-    class _FakeAsyncClient:
-        def __init__(self, *a, **kw):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def get(self, url, **kw):
-            return _FakeResp(404, "<html>There isn't a GitHub Pages site here.</html>")
-
-    monkeypatch.setattr(recon_engine.httpx, "AsyncClient", _FakeAsyncClient)
+    real_client = recon_engine.httpx.AsyncClient
+    page = "<html>There isn't a GitHub Pages site here.</html>"
+    transport = recon_engine.httpx.MockTransport(lambda request: recon_engine.httpx.Response(404, text=page))
+    monkeypatch.setattr(recon_engine.httpx, "AsyncClient", lambda **kw: real_client(transport=transport))
     tk_hits, tk_findings = asyncio.run(
         recon_engine.run_subzy_takeover_check(
             ["orphan.example.com"],
@@ -1658,7 +1648,6 @@ def test_web_recon_subraptor_takeover_feroxbuster_and_wordlists(tmp_path, monkey
 
 def test_tech_stack_fingerprinting_and_cve_poc_intel(monkeypatch):
     import asyncio
-    import io
     import json
     import zipfile
     import backend.main as main_mod
@@ -1877,7 +1866,6 @@ def test_tech_stack_fingerprinting_and_cve_poc_intel(monkeypatch):
 
 
 def test_cloud_security_prowler_profiles_ocsf_and_reports(monkeypatch):
-    import io
     import json
     import zipfile
     import backend.main as main_mod
@@ -1892,7 +1880,7 @@ def test_cloud_security_prowler_profiles_ocsf_and_reports(monkeypatch):
         "aws_secret_access_key": "super-secret-aws-key-value",
     }
     enc = prowler_engine.encrypt_cloud_credentials(secret_creds)
-    assert enc.startswith("v1:") and "super-secret-aws-key-value" not in enc
+    assert enc.startswith("v2:") and "super-secret-aws-key-value" not in enc
     dec = prowler_engine.decrypt_cloud_credentials(enc)
     assert dec == secret_creds
     masked = prowler_engine.mask_cloud_credentials(secret_creds)
@@ -1998,7 +1986,6 @@ def test_cloud_security_prowler_profiles_ocsf_and_reports(monkeypatch):
 
 def test_internal_ad_netexec_enum4linux_bloodhound_azurehound_responder(monkeypatch):
     import asyncio
-    import io
     import json
     import zipfile
     import backend.main as main_mod
@@ -2228,7 +2215,6 @@ def test_internal_ad_netexec_enum4linux_bloodhound_azurehound_responder(monkeypa
 
 def test_external_osint_shodan_rdap_greynoise_and_reports(monkeypatch):
     import asyncio
-    import io
     import json
     import zipfile
     import httpx

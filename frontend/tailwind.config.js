@@ -1,3 +1,6 @@
+// Theme tokens as real Tailwind colours, so variants (hover:) and opacity (/60) work on them.
+const token = (name) => `color-mix(in srgb, var(${name}) calc(<alpha-value> * 100%), transparent)`;
+
 /** @type {import('tailwindcss').Config} */
 export default {
   content: [
@@ -7,6 +10,35 @@ export default {
   darkMode: 'class',
   theme: {
     extend: {
+      fontFamily: {
+        sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'],
+        mono: ['"JetBrains Mono"', 'ui-monospace', 'monospace'],
+      },
+      backgroundColor: {
+        canvas: token('--bg-canvas'),
+        panel: token('--bg-panel'),
+        subtle: token('--bg-subtle'),
+        hover: token('--bg-hover'),
+        active: token('--bg-active'),
+        'theme-accent': token('--accent'),
+        'theme-muted': token('--text-muted'),
+      },
+      textColor: {
+        'theme-primary': token('--text-primary'),
+        'theme-secondary': token('--text-secondary'),
+        'theme-muted': token('--text-muted'),
+        'theme-accent': token('--accent'),
+      },
+      // divide-* inherits these
+      borderColor: {
+        theme: token('--border-default'),
+        'theme-subtle': token('--border-subtle'),
+        'theme-strong': token('--border-strong'),
+        'theme-accent': token('--accent'),
+      },
+      accentColor: {
+        'theme-accent': 'var(--accent)',
+      },
       colors: {
         cyber: {
           dark: '#080a0f',

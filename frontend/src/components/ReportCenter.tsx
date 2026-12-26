@@ -4,11 +4,7 @@ import {
   Printer,
   Download,
   Eye,
-  Building2,
-  Layers,
-  Check,
   X,
-  ShieldCheck,
   Loader2,
   FileEdit,
   ChevronDown,
@@ -22,6 +18,9 @@ import { Scan, Finding, Organization, ScannerProfile, SavedReport } from '../typ
 import { api } from '../services/api';
 import { useToast, ConfirmModal } from './UIFeedback';
 import { useI18n } from '../i18n/LanguageContext';
+import { usePermissions } from '../utils/permissions';
+import { clickable, useDialog } from '../utils/ui';
+import { engineLabel as engineName, engineOutcomeLabel, scanStatusLabel } from '../utils/scan';
 
 interface ReportCenterProps {
   scans: Scan[];
@@ -29,6 +28,7 @@ interface ReportCenterProps {
   organizations: Organization[];
   scannerProfile: ScannerProfile;
   selectedScanId: string | null;
+  selectedOrgId: string;
 }
 
 const SEVERITY_ORDER: Record<string, number> = {
@@ -55,10 +55,18 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
   organizations,
   scannerProfile,
   selectedScanId,
+  selectedOrgId,
 }) => {
   const { lang, locale, L } = useI18n();
   const { showToast } = useToast();
-  const [scanId, setScanId] = useState<string>(selectedScanId || scans[0]?.id || '');
+  const { canOperate } = usePermissions();
+  const [chosenScanId, setScanId] = useState<string>(selectedScanId || '');
+  // 'ALL' or a scan of another tenant is not a valid source: fall back to the first one listed
+  const scanId = scans.some((s) => s.id === chosenScanId) ? chosenScanId : scans[0]?.id || '';
+  const [scanDetails, setScanDetails] = useState<Scan | null>(null);
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+  const [viewer, setViewer] = useState<{ title: string; html?: string; pdfUrl?: string } | null>(null);
+  const [isOpeningReport, setIsOpeningReport] = useState<boolean>(false);
   const [hasCustomTitle, setHasCustomTitle] = useState<boolean>(false);
   const [hasCustomNotes, setHasCustomNotes] = useState<boolean>(false);
   const [reportTitle, setReportTitle] = useState<string>(() => (lang === 'it' ? DEFAULT_TITLES.it : DEFAULT_TITLES.en));
@@ -92,16 +100,58 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
 
   const loadSavedReports = async () => {
     try {
-      const list = await api.getReports();
-      setSavedReports(list);
-    } catch {
-      // ignore transient error
+      setSavedReports(await api.getReports(selectedOrgId));
+    } catch (err: any) {
+      showToast(err.message, 'error');
     }
   };
 
   useEffect(() => {
     loadSavedReports();
-  }, []);
+  }, [selectedOrgId]);
+
+  // Hosts and AI analysis are only in the full scan, not in the list
+  useEffect(() => {
+    setScanDetails(null);
+    setDetailsError(null);
+    if (!scanId) return;
+    let cancelled = false;
+    api.getScan(scanId)
+      .then((d) => !cancelled && setScanDetails(d))
+      .catch((e) => !cancelled && setDetailsError(e.message));
+    return () => {
+      cancelled = true;
+    };
+  }, [scanId]);
+
+  const closeViewer = () => {
+    if (viewer?.pdfUrl) URL.revokeObjectURL(viewer.pdfUrl);
+    setViewer(null);
+  };
+
+  const openReport = async (r: SavedReport) => {
+    setSelectedReportId(r.id);
+    setIsOpeningReport(true);
+    try {
+      const content = await api.viewSavedReport(r.id);
+      if (!content) {
+        showToast(L('This format cannot be shown in the browser: the file was downloaded.', 'Formato non visualizzabile nel browser: il file è stato scaricato.'), 'info');
+      } else if (content.kind === 'html') {
+        setViewer({ title: r.title, html: content.html });
+      } else {
+        setViewer({ title: r.title, pdfUrl: URL.createObjectURL(content.blob) });
+      }
+    } catch (err: any) {
+      showToast(err.message, 'error');
+    } finally {
+      setIsOpeningReport(false);
+    }
+  };
+
+  const downloadReport = (r: SavedReport) => {
+    setSelectedReportId(r.id);
+    api.downloadSavedReport(r.id).catch((err) => showToast(err.message, 'error'));
+  };
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -109,8 +159,15 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
         setIsReportDropdownOpen(false);
       }
     };
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsReportDropdownOpen(false);
+    };
     document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onEscape);
+    };
   }, []);
 
   const formatReportDate = (iso?: string) => {
@@ -147,9 +204,12 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
     return () => { active = false; };
   }, []);
 
-  const currentScan = scans.find((s) => s.id === scanId) || scans[0];
-  const clientOrg = organizations.find((o) => o.id === currentScan?.org_id) || organizations[0];
-  const scanFindings = [...findings.filter((f) => f.scan_id === currentScan?.id)].sort(
+  const currentScan = scans.find((s) => s.id === scanId);
+  const clientOrg = organizations.find((o) => o.id === currentScan?.org_id);
+  const allScanFindings = findings.filter((f) => f.scan_id === currentScan?.id);
+  // Same rule as the exported documents: false positives are left out, the rest is listed
+  const closedCount = allScanFindings.filter((f) => f.status === 'false_positive').length;
+  const scanFindings = allScanFindings.filter((f) => f.status !== 'false_positive').sort(
     (a, b) =>
       (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9) ||
       (b.cvss || 0) - (a.cvss || 0)
@@ -215,25 +275,57 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
     const medLabel = L('Medium', 'Medie');
     const lowLabel = L('Low', 'Basse');
     const remediationTitle = L('Remediation Plan & Recommendations (Standard Template)', 'Piano di Remediation & Raccomandazioni (Template Standard)');
-    const thPriority = L('Priority', "Priorita'");
+    const thPriority = L('Priority', 'Priorità');
     const thAction = L('Recommended Action', 'Azione Consigliata');
     const thSLA = L('SLA / Timeline', 'SLA / Tempistica');
     const thStatus = L('Status / Notes', 'Stato / Note');
     const p1Label = L('P1 - Immediate', 'P1 - Immediata');
-    const p1Action = L(`Mitigation of ${criticalCount + highCount} high-impact findings (Critical/High).`, `Mitigazione di ${criticalCount + highCount} criticita' ad alto impatto (Critical/High).`);
+    const p1Action = L(`Mitigation of ${criticalCount + highCount} high-impact findings (Critical/High).`, `Mitigazione di ${criticalCount + highCount} criticità ad alto impatto (Critical/High).`);
     const p1SLA = L('24 - 72 hours', '24 - 72 ore');
     const p1Status = L('[To be planned]', '[Da pianificare]');
     const p2Label = L('P2 - Medium Term', 'P2 - Medio Termine');
     const p2Action = L(`Configuration hardening and remediation of ${mediumCount} Medium findings.`, `Hardening configurazioni e remediation di ${mediumCount} finding Medi.`);
     const p2SLA = L('14 - 30 days', '14 - 30 giorni');
     const p3Label = L('P3 - Improvement', 'P3 - Miglioramento');
-    const p3Action = L(`Periodic verification for ${lowCount} Low/Informational findings.`, `Verifica periodica per ${lowCount} finding Bassi/Informativi.`);
+    const p3Action = L(`Periodic verification for ${lowCount + infoCount} Low/Informational findings.`, `Verifica periodica per ${lowCount + infoCount} finding Bassi/Informativi.`);
     const p3SLA = L('Next cycle', 'Prossimo ciclo');
     const findingsInventoryTitle = L('2. Vulnerability Findings Inventory', '2. Inventario Risultati di Vulnerabilità');
     const hostLabel = L('Host', 'Host');
     const portLabel = L('Port', 'Porta');
     const engineLabel = L('Engine', 'Motore');
     const blueTeamFixLabel = L('Blue Team Fix:', 'Fix Blue Team:');
+
+    const outcomes = Object.entries(currentScan?.engine_status || {});
+    const isPartial = Boolean(currentScan && (currentScan.status !== 'completed' || currentScan.incomplete));
+    const coverageHtml = isPartial
+      ? `<div style="font-size: 12px; background: #fffbeb; border-left: 3px solid #f59e0b; padding: 8px; margin: 12px 0;">
+          <strong>${L('Incomplete coverage', 'Copertura incompleta')}</strong> — ${L('Scan status', 'Stato scansione')}: ${escHtml(scanStatusLabel(currentScan!.status, L))}.
+          ${L('Missing findings do not mean the target is safe.', "L'assenza di finding non significa che il target sia sicuro.")}
+          ${outcomes.filter(([, o]) => o.status !== 'ok').length ? `<ul style="margin: 4px 0 0 16px; padding: 0;">${outcomes.filter(([, o]) => o.status !== 'ok').map(([id, o]) => `<li>${escHtml(engineName(id))}: ${escHtml(engineOutcomeLabel(o.status, L))}${o.reason ? ` — ${escHtml(o.reason)}` : ''}</li>`).join('')}</ul>` : ''}
+        </div>`
+      : '';
+    const ai = includeAI ? scanDetails?.ai_analysis : undefined;
+    const listHtml = (items: string[]) => `<ul style="font-size: 12px; padding-left: 18px;">${items.map((i) => `<li>${escHtml(i)}</li>`).join('')}</ul>`;
+    const aiHtml = ai
+      ? `<h2>${L('AI Purple Team Analysis', 'Analisi Purple Team AI')}</h2>
+         <p style="font-size: 13px; white-space: pre-line;">${escHtml(ai.executive_summary)}</p>
+         ${ai.red_team_paths.length ? `<strong style="font-size: 12px;">Red Team</strong>${listHtml(ai.red_team_paths)}` : ''}
+         ${ai.blue_team_priorities.length ? `<strong style="font-size: 12px;">Blue Team</strong>${listHtml(ai.blue_team_priorities)}` : ''}`
+      : '';
+    const hosts = includeHostTopology ? scanDetails?.hosts || [] : [];
+    const hostsHtml = hosts.length
+      ? `<h2>${L('Host & Port Topology', 'Topologia Host & Porte')}</h2>
+         <table style="width: 100%; border-collapse: collapse; font-size: 12px;">
+           ${hosts.map((h) => `<tr>
+             <td style="padding: 6px; border: 1px solid #d1d5db; font-family: monospace;">${escHtml(h.ip)}${h.hostname && h.hostname !== h.ip ? `<br>${escHtml(h.hostname)}` : ''}</td>
+             <td style="padding: 6px; border: 1px solid #d1d5db;">${escHtml(h.os || '')}</td>
+             <td style="padding: 6px; border: 1px solid #d1d5db; font-family: monospace;">${h.ports.map((p) => escHtml(`${p.port}/${p.protocol} ${p.service || ''} ${p.version || ''}`.trim())).join('<br>') || '-'}</td>
+           </tr>`).join('')}
+         </table>`
+      : '';
+    const closedNote = closedCount
+      ? `<p style="font-size: 12px; color: #4b5563;">${L(`${closedCount} finding(s) marked as false positive are not listed.`, `${closedCount} finding contrassegnati come falsi positivi non sono elencati.`)}</p>`
+      : '';
 
     return `<!DOCTYPE html>
 <html lang="${lang}">
@@ -284,13 +376,14 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
   <div style="margin-bottom: 18px;">
     <h1>${safeTitle}</h1>
     <div style="font-size: 13px; color: #4b5563;">
-      ${targetOrgLabel}: <strong>${safeOrgName}</strong> (${safeOrgIndustry})<br>
+      ${targetOrgLabel}: <strong>${safeOrgName}</strong> ${clientOrg?.industry ? `(${safeOrgIndustry})` : ''}<br>
       ${scanTargetsLabel}: <code>${safeTargets}</code>
     </div>
   </div>
 
   <h2>${execSummaryTitle}</h2>
-  <p style="font-size: 13px;">${safeExecNotes}</p>
+  <p style="font-size: 13px; white-space: pre-line;">${safeExecNotes}</p>
+  ${coverageHtml}
 
   <div class="grid-kpi">
     <div class="kpi-card"><div class="kpi-num crit">${criticalCount}</div><div style="font-size:11px;">${critLabel}</div></div>
@@ -332,11 +425,14 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
     </tbody>
   </table>
 
+  ${aiHtml}
+
   <h2>${findingsInventoryTitle}</h2>
+  ${closedNote}
   ${scanFindings.map((f, i) => `
     <div class="finding-card">
       <div style="display: flex; justify-content: space-between;">
-        <strong>#${i + 1} ${escHtml(f.title)}</strong>
+        <strong>#${i + 1} ${escHtml(f.title)}${f.status === 'resolved' ? ` (${L('resolved', 'risolto')})` : ''}</strong>
         <span class="badge badge-${escHtml(f.severity.toLowerCase())}">${escHtml(f.severity)} (CVSS ${f.cvss.toFixed(1)})</span>
       </div>
       <div style="font-size: 11px; color: #4b5563; font-family: monospace; margin: 4px 0;">${hostLabel}: ${escHtml(f.host)} | ${portLabel}: ${escHtml(f.port || 'N/A')} | ${engineLabel}: ${escHtml(f.source_engine.toUpperCase())}</div>
@@ -346,6 +442,8 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
     </div>
   `).join('')}
 
+  ${hostsHtml}
+
   <div class="footer">
     ${safeFooter}
   </div>
@@ -353,55 +451,42 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
 </html>`;
   };
 
-  const handleDownloadHTML = async () => {
-    if (!currentScan) {
-      const html = generateStandaloneHTML();
-      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `UrielScan_Report_${clientOrg?.name ? clientOrg.name.replace(/\s+/g, '_') : 'Assessment'}.html`;
-      link.click();
-      URL.revokeObjectURL(url);
-      showToast(L('HTML report downloaded successfully.', 'Report HTML scaricato con successo.'), 'success');
-      return;
-    }
-    setExportingFormat('html');
-    try {
-      await api.downloadCustomReport({
-        scan_id: currentScan.id,
-        format: 'html',
-        report_title: reportTitle,
-        classification,
-        executive_notes: executiveNotes,
-        include_ai: includeAI,
-        include_evidence: includeEvidence,
-        include_host_topology: includeHostTopology,
-        lang,
-      });
-      await loadSavedReports();
-      showToast(L('HTML report saved and downloaded successfully.', 'Report HTML salvato e scaricato con successo.'), 'success');
-    } catch (err: any) {
-      showToast(err?.message || L('Error generating HTML report', 'Errore generazione report HTML'), 'error');
-    } finally {
-      setExportingFormat(null);
-    }
+  // The report runs in a sandboxed frame without scripts; printing is started from here, because the
+  // CSP blocks inline handlers inside the document.
+  const printFrameRef = useRef<HTMLIFrameElement>(null);
+  // `id` remounts the frame, so that printing the same document twice works
+  const [printJob, setPrintJob] = useState<{ id: number; html: string } | null>(null);
+  const handlePrintPDF = () => setPrintJob({ id: Date.now(), html: generateStandaloneHTML() });
+  const handlePrintFrameLoaded = () => {
+    const win = printFrameRef.current?.contentWindow;
+    if (!win) return;
+    win.focus();
+    win.print();
   };
 
-  const handlePrintPDF = () => {
-    const html = generateStandaloneHTML();
-    const printWindow = window.open('', '_blank');
-    if (printWindow) {
-      printWindow.document.write(html);
-      printWindow.document.close();
-      printWindow.focus();
-      setTimeout(() => {
-        printWindow.print();
-      }, 500);
-    }
-  };
+  const previewRef = useDialog(isPreviewOpen, () => setIsPreviewOpen(false));
+  const viewerRef = useDialog(viewer !== null, closeViewer);
+  const detailsPending = Boolean(currentScan) && !scanDetails && !detailsError;
 
-  const handleDownloadBackendReport = async (format: 'docx' | 'pdf') => {
+  const viewerModal = viewer && (
+    <div className="fixed inset-0 !mt-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/70">
+      <div ref={viewerRef} role="dialog" aria-modal="true" aria-label={viewer.title} tabIndex={-1} className="card-industrial w-full max-w-5xl h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+        <div className="flex items-center justify-between gap-2 p-3 border-b border-theme bg-subtle">
+          <span className="text-xs font-bold text-theme-primary truncate">{viewer.title}</span>
+          <button onClick={closeViewer} aria-label={L('Close', 'Chiudi')} className="btn-secondary p-1">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        {viewer.html !== undefined ? (
+          <iframe title={viewer.title} sandbox="" srcDoc={viewer.html} className="flex-1 w-full bg-white border-0" />
+        ) : (
+          <iframe title={viewer.title} src={viewer.pdfUrl} className="flex-1 w-full bg-white border-0" />
+        )}
+      </div>
+    </div>
+  );
+
+  const handleDownloadBackendReport = async (format: 'docx' | 'pdf' | 'html') => {
     if (!currentScan) {
       showToast(L('Please select a valid scan first.', 'Seleziona prima una scansione valida.'), 'error');
       return;
@@ -423,7 +508,7 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
       showToast(
         format === 'docx'
           ? L('Editable DOCX report saved & downloaded.', 'Report DOCX modificabile salvato e scaricato.')
-          : L('PDF report saved & downloaded.', 'Report PDF salvato e scaricato.'),
+          : L(`${format.toUpperCase()} report saved & downloaded.`, `Report ${format.toUpperCase()} salvato e scaricato.`),
         'success'
       );
     } catch (err: any) {
@@ -503,7 +588,7 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
                     return (
                       <tr
                         key={r.id}
-                        onClick={() => setSelectedReportId(r.id)}
+                        {...clickable(() => setSelectedReportId(r.id))}
                         className={`cursor-pointer hover:bg-subtle/60 transition ${isSelected ? 'row-selected-theme' : ''}`}
                       >
                         <td className="py-2.5 px-3">
@@ -532,10 +617,10 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setSelectedReportId(r.id);
-                              api.openSavedReport(r.id, false).catch((err) => showToast(err?.message || 'Error', 'error'));
+                              openReport(r);
                             }}
-                            className="btn-secondary px-2 py-1 text-[11px] inline-flex items-center space-x-1"
+                            disabled={isOpeningReport}
+                            className="btn-secondary px-2 py-1 text-[11px] inline-flex items-center space-x-1 disabled:opacity-50"
                             title={L('View / Open Report', 'Visualizza / Apri Report')}
                           >
                             <Eye className="w-3 h-3" />
@@ -545,15 +630,15 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setSelectedReportId(r.id);
-                              api.openSavedReport(r.id, true).catch((err) => showToast(err?.message || 'Error', 'error'));
+                              downloadReport(r);
                             }}
                             className="btn-secondary px-2 py-1 text-[11px] inline-flex items-center space-x-1"
                             title={L('Download File', 'Scarica File')}
+                            aria-label={L('Download File', 'Scarica File')}
                           >
                             <Download className="w-3 h-3" />
                           </button>
-                          <button
+                          {canOperate && <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
@@ -561,9 +646,10 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
                             }}
                             className="btn-secondary px-2 py-1 text-[11px] text-red-400 hover:border-red-500/60 inline-flex items-center"
                             title={L('Delete Report', 'Elimina Report')}
+                            aria-label={L('Delete Report', 'Elimina Report')}
                           >
                             <Trash2 className="w-3 h-3" />
-                          </button>
+                          </button>}
                         </td>
                       </tr>
                     );
@@ -589,17 +675,18 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
             if (!reportToDelete) return;
             setIsDeletingReport(true);
             try {
-              const ok = await api.deleteReport(reportToDelete.id);
-              if (ok) {
-                setSavedReports((prev) => prev.filter((item) => item.id !== reportToDelete.id));
-                showToast(L('Report deleted successfully.', 'Report eliminato con successo.'), 'success');
-              }
+              await api.deleteReport(reportToDelete.id);
+              setSavedReports((prev) => prev.filter((item) => item.id !== reportToDelete.id));
+              showToast(L('Report deleted successfully.', 'Report eliminato con successo.'), 'success');
+              setReportToDelete(null);
+            } catch (err: any) {
+              showToast(err.message, 'error');
             } finally {
               setIsDeletingReport(false);
-              setReportToDelete(null);
             }
           }}
         />
+        {viewerModal}
       </div>
     );
   }
@@ -628,11 +715,13 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => setIsPreviewOpen(true)}
-              className="btn-secondary flex items-center space-x-1.5 px-3 py-1.5 text-xs font-semibold"
+              disabled={!currentScan || detailsPending}
+              className="disabled:opacity-50 btn-secondary flex items-center space-x-1.5 px-3 py-1.5 text-xs font-semibold"
             >
               <Eye className="w-3.5 h-3.5 text-theme-accent" />
               <span>{L('Preview', 'Anteprima')}</span>
             </button>
+            {canOperate && <>
             <button
               onClick={() => handleDownloadBackendReport('docx')}
               disabled={!currentScan || exportingFormat !== null}
@@ -652,16 +741,18 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
               <span>{L('Download PDF', 'Scarica PDF')}</span>
             </button>
             <button
-              onClick={handleDownloadHTML}
-              disabled={exportingFormat !== null}
+              onClick={() => handleDownloadBackendReport('html')}
+              disabled={!currentScan || exportingFormat !== null}
               className="btn-secondary flex items-center space-x-1.5 px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
             >
               {exportingFormat === 'html' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
               <span>HTML</span>
             </button>
+            </>}
             <button
               onClick={handlePrintPDF}
-              className="btn-secondary flex items-center space-x-1.5 px-3 py-1.5 text-xs font-semibold"
+              disabled={!currentScan || detailsPending}
+              className="disabled:opacity-50 btn-secondary flex items-center space-x-1.5 px-3 py-1.5 text-xs font-semibold"
             >
               <Printer className="w-3.5 h-3.5" />
               <span>{L('Print', 'Stampa')}</span>
@@ -681,7 +772,8 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
               <button
                 type="button"
                 onClick={() => setIsReportDropdownOpen((prev) => !prev)}
-                className="input-industrial px-2.5 py-1 text-left flex items-center justify-between gap-3 min-w-[260px] max-w-[430px]"
+                aria-expanded={isReportDropdownOpen}
+                className="input-industrial px-2.5 py-1 text-left flex items-center justify-between gap-3 w-[430px] max-w-[calc(100vw-3.5rem)]"
               >
                 <div className="min-w-0">
                   {activeSavedReport ? (
@@ -703,7 +795,7 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
               </button>
 
               {isReportDropdownOpen && savedReports.length > 0 && (
-                <div className="absolute left-0 top-full mt-1 w-96 bg-panel border border-theme rounded shadow-xl z-50 max-h-72 overflow-y-auto py-1">
+                <div className="absolute left-0 top-full mt-1 w-96 max-w-[calc(100vw-3.5rem)] bg-panel border border-theme rounded shadow-xl z-50 max-h-72 overflow-y-auto py-1">
                   {savedReports.map((r) => {
                     const isSelected = activeSavedReport?.id === r.id;
                     return (
@@ -711,9 +803,8 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
                         key={r.id}
                         type="button"
                         onClick={() => {
-                          setSelectedReportId(r.id);
                           setIsReportDropdownOpen(false);
-                          api.openSavedReport(r.id, false).catch((e) => showToast(e?.message || 'Error', 'error'));
+                          openReport(r);
                         }}
                         className={`w-full px-3 py-2 text-left hover:bg-hover transition border-b border-theme-subtle last:border-b-0 cursor-pointer ${isSelected ? 'row-selected-theme' : ''}`}
                       >
@@ -765,27 +856,29 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
+                <label htmlFor="report-scan" className="block text-xs font-medium text-theme-secondary mb-1">
                   {L('Source Scan', 'Scansione di Origine')}
                 </label>
                 <select
+                  id="report-scan"
                   value={scanId}
                   onChange={(e) => setScanId(e.target.value)}
                   className="input-industrial w-full px-2.5 py-1.5 text-xs"
                 >
                   {scans.map((s) => (
                     <option key={s.id} value={s.id} className="bg-panel text-theme-primary">
-                      {s.name} ({s.status})
+                      {s.name} ({scanStatusLabel(s.status, L)}{s.incomplete ? ` · ${L('incomplete', 'incompleta')}` : ''})
                     </option>
                   ))}
                 </select>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
+                <label htmlFor="report-class" className="block text-xs font-medium text-theme-secondary mb-1">
                   {L('Confidentiality Classification', 'Classificazione Riservatezza')}
                 </label>
                 <select
+                  id="report-class"
                   value={classification}
                   onChange={(e) => setClassification(e.target.value as any)}
                   className="input-industrial w-full px-2.5 py-1.5 text-xs font-mono"
@@ -798,10 +891,11 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
               </div>
 
               <div className="md:col-span-2">
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
+                <label htmlFor="report-title" className="block text-xs font-medium text-theme-secondary mb-1">
                   {L('Main Report Title', 'Titolo Principale del Report')}
                 </label>
                 <input
+                  id="report-title"
                   type="text"
                   value={reportTitle}
                   onChange={(e) => {
@@ -813,10 +907,11 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
               </div>
 
               <div className="md:col-span-2">
-                <label className="block text-xs font-medium text-theme-secondary mb-1">
+                <label htmlFor="report-notes" className="block text-xs font-medium text-theme-secondary mb-1">
                   {L('Executive Summary Notes for Management', 'Note di Sintesi Esecutiva per il Management')}
                 </label>
                 <textarea
+                  id="report-notes"
                   rows={3}
                   value={executiveNotes}
                   onChange={(e) => {
@@ -829,9 +924,13 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
             </div>
 
             <div className="pt-2 border-t border-theme-subtle space-y-2">
-              <label className="text-xs font-semibold text-theme-secondary block">
+              <div className="text-xs font-semibold text-theme-secondary">
                 {L('Sections to Include', 'Sezioni da Includere')}
-              </label>
+              </div>
+              {detailsError && <p role="alert" className="text-xs text-red-400">{L('Hosts and AI analysis not loaded for the preview:', "Host e analisi AI non caricati per l'anteprima:")} {detailsError}</p>}
+              {scanDetails && includeAI && !scanDetails.ai_analysis && (
+                <p className="text-[11px] text-theme-muted">{L('This scan has no AI analysis yet: run one in AI Purple Analyst to include it.', 'Questa scansione non ha ancora un\'analisi AI: eseguila in AI Purple Analyst per includerla.')}</p>
+              )}
               <div className="flex flex-wrap gap-4 text-xs text-theme-primary">
                 <label className="flex items-center space-x-2 cursor-pointer">
                   <input
@@ -878,10 +977,11 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
                 <div className="text-[11px] text-theme-muted font-mono mt-1">Scope: {currentScan?.targets}</div>
               </div>
               <div className="p-2.5 rounded bg-subtle border border-theme font-mono text-[11px] space-y-1">
-                <div>{L('Total Findings:', 'Totale Finding:')} <strong>{scanFindings.length}</strong></div>
+                <div>{L('Findings in the report:', 'Finding nel report:')} <strong>{scanFindings.length}</strong></div>
                 <div className="text-red-400">{L('Critical:', 'Critiche:')} {criticalCount}</div>
                 <div className="text-orange-400">{L('High:', 'Alte:')} {highCount}</div>
                 <div className="text-amber-400">{L('Medium:', 'Medie:')} {mediumCount}</div>
+                {closedCount > 0 && <div className="text-theme-muted">{L('False positives left out:', 'Falsi positivi esclusi:')} {closedCount}</div>}
               </div>
             </div>
           </div>
@@ -890,27 +990,44 @@ export const ReportCenter: React.FC<ReportCenterProps> = ({
 
       {/* Preview Modal */}
       {isPreviewOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in">
-          <div className="card-industrial w-full max-w-4xl max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">
+        <div className="fixed inset-0 !mt-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in">
+          <div ref={previewRef} role="dialog" aria-modal="true" aria-label={L('Report Preview', 'Anteprima Report')} tabIndex={-1} className="card-industrial w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
             <div className="flex items-center justify-between p-3 border-b border-theme bg-subtle">
               <span className="text-xs font-bold text-theme-primary">{L('Assessment Document Preview', 'Anteprima Documento di Valutazione')}</span>
               <button
                 onClick={() => setIsPreviewOpen(false)}
+                aria-label={L('Close', 'Chiudi')}
                 className="btn-secondary p-1 text-theme-muted hover:text-theme-primary"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto p-6 bg-white text-slate-900">
+            <div className="flex-1 overflow-hidden bg-white">
               <iframe
                 title={L('Report Preview', 'Anteprima Report')}
                 sandbox=""
                 srcDoc={generateStandaloneHTML()}
-                className="w-full h-[600px] border-0"
+                className="w-full h-[75vh] border-0"
               />
             </div>
           </div>
         </div>
+      )}
+
+      {viewerModal}
+
+      {printJob && (
+        <iframe
+          key={printJob.id}
+          ref={printFrameRef}
+          title={L('Report to print', 'Report da stampare')}
+          sandbox="allow-same-origin allow-modals"
+          srcDoc={printJob.html}
+          onLoad={handlePrintFrameLoaded}
+          aria-hidden="true"
+          tabIndex={-1}
+          className="fixed -left-[9999px] top-0 w-[210mm] h-[297mm] border-0"
+        />
       )}
     </div>
   );

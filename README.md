@@ -26,7 +26,22 @@
 - **Windows**: Double-click `start.bat` — launches UrielScan silently in the background via `pythonw.exe` (no console window kept open), logs to `data/urielscan.log`, and automatically opens your browser once ready. Run `stop.bat` to stop it (or `start.bat --console` for visible terminal logs).
 - **Linux / macOS**: `./start.sh` (or `.venv/bin/python run.py`)
 
-Once started, the UrielScan dashboard is available in your browser at **`http://localhost:8000`** (OpenAPI documentation is available at `http://localhost:8000/docs`).
+Once started, the UrielScan dashboard is available in your browser at **`http://localhost:8000`** . The first login is `admin` / `admin`, accepted **only from the machine UrielScan runs on**, and the password must be changed right away.
+
+If you can only reach the server through a tunnel or another machine, set the first password from the server's terminal:
+
+```bash
+.venv/bin/python -m backend.manage set-password admin     # Windows: .venv\Scripts\python -m backend.manage set-password admin
+```
+
+The same tool offers `list-users` and `reset-2fa`. The interactive API documentation is off by default: start with `URIELSCAN_ENABLE_DOCS=1` to serve it at `/docs`.
+
+### 3. Updating an Existing Installation
+1. Stop UrielScan and back up the whole `data/` folder, **including the hidden files** `.cloud_key` and `.session_secret`: without `.cloud_key` the stored credentials cannot be decrypted.
+2. Replace the application files (keep `data/`, `reports/` and `bin/`), then run `install.sh` / `install.bat` again to add new dependencies.
+3. Start UrielScan: the database is migrated on first start. The migration is one-way, so going back to an older version means restoring the backup.
+
+See [CHANGELOG.md](CHANGELOG.md) for what each version changes.
 
 ## Remote Probe Agent (MSP Client Networks)
 
@@ -48,7 +63,7 @@ To scan internal client networks without opening inbound firewall ports or encou
 
 In **New Scan Studio → Outbound Network Routing** (local scans), choose between:
 - **Direct (Local IP)**: Standard egress and internal LAN/subnet scanning.
-- **Onion Routing (Tor)**: Launches the managed Tor Expert Bundle (`socks5h://127.0.0.1:19050` / ControlPort `19051`), supports `.onion` services, verifies Tor Exit IP, supports one-click **New Circuit (`SIGNAL NEWNYM`)**, and enforces fail-closed leak protection (direct Nmap is skipped or wrapped safely with `torsocks` on Unix while Native Net runs TCP/Banner probes over SOCKS5).
+- **Onion Routing (Tor)**: Launches the managed Tor Expert Bundle (`socks5h://127.0.0.1:19050` / ControlPort `19051`), supports `.onion` services, verifies Tor Exit IP, supports one-click **New Circuit (`SIGNAL NEWNYM`)**, and enforces fail-closed leak protection (Nmap is skipped and the native engine checks the ports over SOCKS5; the scan does not start unless the exit is confirmed as Tor).
 - **Custom SOCKS5 / HTTP Proxy**: Route Native TCP/SSL/Web, Nuclei, and OWASP ZAP traffic through an external VPS SSH/SOCKS5 tunnel, WireGuard gateway, or HTTP proxy (`socks5h://`, `socks5://`, `http://`, `https://`) with live Exit IP verification.
 
 <img width="1917" height="1198" alt="image" src="https://github.com/user-attachments/assets/31bbcb18-2ad3-45d9-b5b5-c4ce2308ed1b" />
@@ -85,9 +100,12 @@ Accessible under **Cloud Security → Internal & AD**, UrielScan provides a dedi
 
 ## Reporting, AI Analyst & Archive
 
-- **White-Label Reports & Exports**: Generate **HTML**, **PDF**, **DOCX**, **CSV**, and **TXT** reports with Provider + Client dual branding, persistent Saved Report history, and dedicated tables for **Attack Surface & Tech Stack**, **CVE/KEV/PoC Intel**, **External OSINT**, **Cloud Security Posture (Prowler CSPM)**, and **Internal Network / AD / Entra ID**.
+- **White-Label Reports & Exports**: Generate **HTML**, **PDF**, **DOCX**, **CSV**, **TXT**, **JSON**, and **SARIF 2.1.0** reports with Provider + Client dual branding, persistent Saved Report history, and dedicated tables for **Attack Surface & Tech Stack**, **CVE/KEV/PoC Intel**, **External OSINT**, **Cloud Security Posture (Prowler CSPM)**, and **Internal Network / AD / Entra ID**.
 - **Purple Team AI Analyst**: Supports **Google Gemini**, **OpenAI**, **Anthropic Claude**, **Ollama (Local)**, and a built-in **Offline Heuristic Engine**, with persistent Saved AI Analyses history and executive/single-finding insights.
-- **Authentication**: Admin login (`admin:admin` on first boot) with optional **2FA TOTP (RFC 6238)** QR setup and password management.
+- **Scan Comparison**: See what is new, still open, or resolved since the previous scan of the same targets. Triage decisions (false positive, accepted) carry over to later scans.
+- **Honest Coverage**: Each scan records which engines completed, failed, or were skipped and why. Reports flag incomplete scans, so an empty result is never mistaken for a clean one.
+- **Notifications**: Slack, Discord, Teams, or generic webhook when a scan finds new issues above a chosen severity.
+- **Authentication & Roles**: `admin`, `analyst`, and `viewer` users, optional **2FA TOTP (RFC 6238)**, session revocation, rate limiting, and an audit log.
 
 *Example - Report:*
 
@@ -133,6 +151,10 @@ Accessible under **Cloud Security → Internal & AD**, UrielScan provides a dedi
   - [`agent/urielscan_probe.py`](agent/urielscan_probe.py): Zero-dependency Python remote probe supporting Native, Nmap, and Nuclei scans over outbound HTTPS polling.
 - **Web Frontend (`frontend/`)**:
   - React + TypeScript + TailwindCSS SPA compiled into `frontend/dist`, featuring industrial multi-theme support (`Uriel Ops` default) and bilingual `EN / IT` switching.
+
+## Responsible Use
+
+Scan only systems you own or have written permission to test. To report a vulnerability in UrielScan itself, see [SECURITY.md](SECURITY.md).
 
 ## UrielScan Engines
 

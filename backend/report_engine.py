@@ -1,18 +1,15 @@
-import os
 import html
 import json
 import uuid
 import base64
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Dict, Any, List, Optional
-from backend.database import get_db_connection, get_scan_by_id, get_findings_for_scan, get_organization_by_id, get_settings
+from typing import Dict, Any, Optional
+from backend.database import (
+    REPORTS_DIR, compute_risk, get_db_connection, get_findings_for_scan, get_organization_by_id, get_scan_by_id,
+    get_settings, severity_counts,
+)
 from backend.scanners.deduplicator import sort_findings_by_severity
-from backend.export_engine import _load_urielscan_logo_bytes
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-REPORTS_DIR = BASE_DIR / "reports"
-REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+from backend.export_engine import _load_urielscan_logo_bytes, coverage_warning, engine_coverage_rows, format_ports
 
 
 def _esc(val: Any) -> str:
@@ -91,7 +88,7 @@ def _build_recon_html_section(recon: Dict[str, Any], is_it: bool) -> str:
             f"</tr>"
         )
     sub_table = (
-        f"<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
+        "<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
         + ("Sottodomini HTTP/S Attivi (httpx)" if is_it else "Live HTTP/S Subdomains (httpx)")
         + "</h4><table class='custom-table'><thead><tr>"
         + "<th>URL / Subdomain</th><th>Status</th><th>Title</th><th>Tech</th><th>CNAME</th>"
@@ -113,7 +110,7 @@ def _build_recon_html_section(recon: Dict[str, Any], is_it: bool) -> str:
             f"</tr>"
         )
     dns_table = (
-        f"<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
+        "<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
         + ("Audit Zona DNS & AXFR" if is_it else "DNS Zone & AXFR Audit")
         + "</h4><table class='custom-table'><thead><tr>"
         + "<th>Domain</th><th>Nameservers</th><th>AXFR</th><th>Wildcard</th><th>SPF / DMARC</th>"
@@ -133,7 +130,7 @@ def _build_recon_html_section(recon: Dict[str, Any], is_it: bool) -> str:
             f"</tr>"
         )
     dir_table = (
-        f"<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
+        "<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
         + ("Percorsi Web Enumerati (Feroxbuster)" if is_it else "Discovered Web Paths (Feroxbuster)")
         + "</h4><table class='custom-table'><thead><tr>"
         + "<th>Status</th><th>URL / Path</th><th>Size</th><th>Content-Type</th>"
@@ -156,7 +153,7 @@ def _build_recon_html_section(recon: Dict[str, Any], is_it: bool) -> str:
             f"</tr>"
         )
     tech_table = (
-        f"<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
+        "<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
         + ("Stack Tecnologico Rilevato (Wappalyzer / httpx / Nmap)" if is_it else "Detected Technology Stack (Wappalyzer / httpx / Nmap)")
         + "</h4><table class='custom-table'><thead><tr>"
         + "<th>Product</th><th>Version</th><th>Category</th><th>Host / URL</th><th>Source</th>"
@@ -172,6 +169,7 @@ def _build_recon_html_section(recon: Dict[str, Any], is_it: bool) -> str:
         pocs_html = "<br/>".join(
             f"<a href='{_esc(u)}' target='_blank' rel='noopener noreferrer'><code>{_esc(u)}</code></a>"
             for u in (ci.get("poc_urls") or [])[:3]
+            if str(u).startswith(("https://", "http://"))
         ) or "-"
         cve_rows += (
             f"<tr>"
@@ -183,7 +181,7 @@ def _build_recon_html_section(recon: Dict[str, Any], is_it: bool) -> str:
             f"</tr>"
         )
     cve_table = (
-        f"<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
+        "<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
         + ("CVE &amp; PoC Intelligence (NVD / CISA KEV / EPSS)" if is_it else "CVE &amp; PoC Intelligence (NVD / CISA KEV / EPSS)")
         + "</h4><table class='custom-table'><thead><tr>"
         + "<th>CVE</th><th>Component</th><th>CVSS</th><th>EPSS / KEV</th><th>Public PoCs</th>"
@@ -215,7 +213,7 @@ def _build_recon_html_section(recon: Dict[str, Any], is_it: bool) -> str:
             f"</tr>"
         )
     osint_table = (
-        f"<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
+        "<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
         + ("External OSINT Intelligence (Shodan InternetDB / RIPEstat / GreyNoise)")
         + "</h4><table class='custom-table'><thead><tr>"
         + "<th>IP</th><th>ASN / Org / Prefix</th><th>Exposed Ports</th><th>Shodan CVEs / Tags</th><th>GreyNoise</th>"
@@ -279,7 +277,7 @@ def _build_cloud_posture_html_section(cloud_posture: Dict[str, Any], is_it: bool
             f"</tr>"
         )
     svc_table = (
-        f"<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
+        "<h4 style='margin:14px 0 6px;font-size:13px;color:#334155;'>"
         + ("Stato Controlli per Servizio Cloud" if is_it else "Checks Breakdown by Cloud Service")
         + "</h4><table class='custom-table'><thead><tr>"
         + "<th>Service</th><th>Passed</th><th>Failed</th><th>Manual</th>"
@@ -363,7 +361,11 @@ def generate_html_report(
     scan_id: int,
     classification: str = "CONFIDENTIAL - PURPLE TEAM ASSESSMENT",
     custom_title: Optional[str] = None,
-    lang: str = "en"
+    lang: str = "en",
+    executive_notes: str = "",
+    include_ai: bool = True,
+    include_evidence: bool = True,
+    include_host_topology: bool = True,
 ) -> Dict[str, Any]:
     scan = get_scan_by_id(scan_id)
     if not scan:
@@ -377,7 +379,8 @@ def generate_html_report(
 
     org = get_organization_by_id(scan["org_id"]) or {}
     settings = get_settings()
-    findings = sort_findings_by_severity(get_findings_for_scan(scan_id))
+    # What was triaged as false positive has no place in the customer's report
+    findings = sort_findings_by_severity([f for f in get_findings_for_scan(scan_id) if f["status"] != "false_positive"])
     _uriel_raw = _load_urielscan_logo_bytes()
     uriel_logo_uri = f"data:image/png;base64,{base64.b64encode(_uriel_raw).decode('ascii')}" if _uriel_raw else ""
 
@@ -392,18 +395,16 @@ def generate_html_report(
     created_at_human = datetime.now().strftime("%d/%m/%Y %H:%M")
 
     summary = scan.get("summary", {})
-    ai_analysis = scan.get("ai_analysis", {})
+    ai_analysis = scan.get("ai_analysis", {}) if include_ai else {}
     hosts = scan.get("hosts", [])
 
     # Metrics
-    crit_count = summary.get("critical", 0)
-    high_count = summary.get("high", 0)
-    med_count = summary.get("medium", 0)
-    low_count = summary.get("low", 0)
-    info_count = summary.get("info", 0)
-    risk_score = summary.get("risk_score", 0)
+    counts = severity_counts(findings)
+    crit_count, high_count, med_count, low_count, info_count = (counts[k] for k in ("critical", "high", "medium", "low", "info"))
+    risk = compute_risk(counts)
+    risk_score = risk["risk_score"]
 
-    raw_risk_label = str(summary.get("risk_label", "")).upper()
+    raw_risk_label = risk["risk_label"]
     if is_it:
         risk_label_map = {"CRITICAL": "CRITICO", "HIGH": "ALTO", "MEDIUM": "MEDIO", "LOW": "BASSO"}
         risk_label = risk_label_map.get(raw_risk_label, raw_risk_label or ("CRITICO" if risk_score >= 75 else ("ALTO" if risk_score >= 50 else ("MEDIO" if risk_score >= 25 else "BASSO"))))
@@ -472,10 +473,12 @@ def generate_html_report(
     for h in hosts:
         if not isinstance(h, dict):
             continue
+        ports = [p for p in (h.get("ports") or []) if isinstance(p, dict)]
         ports_str = ", ".join([
             f"{_esc(p.get('port'))}/{_esc(p.get('protocol', 'tcp'))} ({_esc(p.get('service', ''))})"
-            for p in (h.get("ports") or []) if isinstance(p, dict)
-        ]) or no_ports_str
+            for p in ports
+        ]) if len(ports) <= 200 else _esc(format_ports(ports, limit=1000))
+        ports_str = ports_str or no_ports_str
         hosts_table_html += f"""
         <tr>
             <td><strong>{_esc(h.get('ip', na_val))}</strong></td>
@@ -498,9 +501,9 @@ def generate_html_report(
         cwe_badge = f"<span class='badge cwe-badge'>{_esc(f.get('cwe_id'))}</span>" if f.get("cwe_id") else ""
         engine_badge = f"<span class='badge engine-badge'>{_esc(str(f.get('source_engine', 'native')).upper())}</span>"
 
-        evidence_html = f"<div class='section-block'><h5>{evidence_lbl}</h5><pre><code>{_esc(f.get('evidence', ''))}</code></pre></div>" if f.get("evidence") else ""
+        evidence_html = f"<div class='section-block'><h5>{evidence_lbl}</h5><pre><code>{_esc(f.get('evidence', ''))}</code></pre></div>" if include_evidence and f.get("evidence") else ""
         remediation_html = f"<div class='section-block'><h5>{rem_lbl}</h5><div class='rem-box'>{_esc(f.get('remediation', ''))}</div></div>" if f.get("remediation") else ""
-        ai_insight_html = f"<div class='section-block ai-box'><h5>{ai_lbl}</h5><p>{_esc(f.get('ai_insight', ''))}</p></div>" if f.get("ai_insight") else ""
+        ai_insight_html = f"<div class='section-block ai-box'><h5>{ai_lbl}</h5><p>{_esc(f.get('ai_insight', ''))}</p></div>" if include_ai and f.get("ai_insight") else ""
 
         findings_dossier_html += f"""
         <div class="card finding-card page-break-inside-avoid">
@@ -511,7 +514,7 @@ def generate_html_report(
                     <span class="badge sev-badge" style="background-color: {sev_color};">{_esc(sev.upper())}</span>
                 </div>
                 <div class="finding-meta-row">
-                    <span><strong>Asset:</strong> {_esc(f.get('host'))}:{_esc(f.get('port'))}</span>
+                    <span><strong>Asset:</strong> {_esc(f.get('host'))}{f":{_esc(f.get('port'))}" if f.get('port') else ''}</span>
                     <span><strong>{service_word}</strong> {_esc(f.get('service', na_val))}</span>
                     <span><strong>CVSS:</strong> {_esc(f.get('cvss', 0.0))}</span>
                     {engine_badge}
@@ -561,15 +564,48 @@ def generate_html_report(
     sec4_title = "4. Schede Tecniche Dettagliate delle Vulnerabilità" if is_it else "4. Detailed Technical Vulnerability Dossiers"
     findings_empty = "<p>Nessuna vulnerabilità rilevata durante la scansione.</p>" if is_it else "<p>No vulnerabilities detected during the scan.</p>"
     gen_by = "Generato da UrielScan &bull; Motore:" if is_it else "Generated by UrielScan &bull; Engine:"
-    page_txt = "Pagina 1 di 1" if is_it else "Page 1 of 1"
+    page_txt = _esc(report_id)
+    notes_html = "".join(f"<p>{_esc(line)}</p>" for line in (executive_notes or "").splitlines() if line.strip())
+    summary_text = ai_analysis.get("executive_summary") or ("" if notes_html else exec_fallback)
+    exec_html = notes_html + (f"<p>{_esc(summary_text)}</p>" if summary_text else "")
+
+    warning = coverage_warning(summary.get("engine_status"), is_it)
+    coverage_html = ""
+    if warning:
+        rows = "".join(
+            "<tr>" + "".join(f"<td>{_esc(cell)}</td>" for cell in row) + "</tr>"
+            for row in engine_coverage_rows(summary.get("engine_status"), is_it)
+        )
+        heads = ("Motore", "Esito", "Note") if is_it else ("Engine", "Outcome", "Notes")
+        coverage_html = (
+            f"<div class='card' style='border-left:6px solid #b45309;padding:16px;margin-bottom:24px;'><p><strong>{_esc(warning)}</strong></p>"
+            f"<table class='custom-table' style='margin-top:10px;'><thead><tr>{''.join(f'<th>{h}</th>' for h in heads)}</tr></thead>"
+            f"<tbody>{rows}</tbody></table></div>"
+        )
     doc_lang = "it" if is_it else "en"
+
+    hosts_section = f"""<!-- Asset Inventory -->
+        <h2 class="section-title page-break-before">{sec3_title}</h2>
+        <table class="custom-table">
+            <thead>
+                <tr>
+                    <th style="width: 140px;">{th_ip}</th>
+                    <th style="width: 200px;">{th_hostname}</th>
+                    <th style="width: 180px;">{th_os}</th>
+                    <th>{th_ports}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {hosts_table_html or hosts_empty}
+            </tbody>
+        </table>""" if include_host_topology else ""
 
     html_content = f"""<!DOCTYPE html>
 <html lang="{doc_lang}">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{report_title} - {report_id}</title>
+    <title>{_esc(report_title)} - {report_id}</title>
     <style>
         :root {{
             --primary: #7c3aed;
@@ -1013,10 +1049,12 @@ def generate_html_report(
             </div>
         </div>
 
+        {coverage_html}
+
         <!-- Executive Summary -->
         <h2 class="section-title">{sec1_title}</h2>
         <div class="exec-card">
-            <p>{_esc(ai_analysis.get('executive_summary', exec_fallback))}</p>
+            {exec_html}
         </div>
 
         <!-- Purple Team Attack Paths & Remediation -->
@@ -1032,21 +1070,7 @@ def generate_html_report(
             </div>
         </div>
 
-        <!-- Asset Inventory -->
-        <h2 class="section-title page-break-before">{sec3_title}</h2>
-        <table class="custom-table">
-            <thead>
-                <tr>
-                    <th style="width: 140px;">{th_ip}</th>
-                    <th style="width: 200px;">{th_hostname}</th>
-                    <th style="width: 180px;">{th_os}</th>
-                    <th>{th_ports}</th>
-                </tr>
-            </thead>
-            <tbody>
-                {hosts_table_html or hosts_empty}
-            </tbody>
-        </table>
+        {hosts_section}
 
         {_build_recon_html_section(summary.get("recon") or {}, is_it)}
         {_build_cloud_posture_html_section(summary.get("cloud_posture") or {}, is_it)}
@@ -1059,7 +1083,7 @@ def generate_html_report(
         <!-- Footer -->
         <div class="report-footer">
             <span>{footer_text}</span>
-            <span>{gen_by} {_esc(ai_analysis.get('provider_used', 'Purple Team Heuristic'))}</span>
+            <span>{gen_by} {_esc(ai_analysis.get('provider_used') or 'UrielScan')}</span>
             <span>{page_txt}</span>
         </div>
     </div>

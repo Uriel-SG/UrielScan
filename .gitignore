@@ -26,3 +26,14 @@ bin/*
 # Node / Frontend
 frontend/node_modules/
 *.log
+
+# Keys, customer data and runtime artifacts: never commit
+data/*
+!data/.gitkeep
+reports/*
+!reports/.gitkeep
+*.secret
+*.pem
+.prowler_venv/
+agent/build_work/
+agent/build_dist/
