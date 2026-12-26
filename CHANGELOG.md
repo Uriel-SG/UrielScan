@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- UrielScan is now released under the MIT License.
+
 ## 1.1.0
 
 A security and reliability review of the whole project. **Read "Before you update" first.**
