@@ -3,6 +3,7 @@
 ## Unreleased
 
 - UrielScan is now released under the MIT License.
+- Linux: `./install.sh` works right after `git clone`, stops with a clear message when `python3-venv` is missing, repairs a half-made `.venv`, and says when some engines could not be installed.
 
 ## 1.1.0
 

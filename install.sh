@@ -20,16 +20,17 @@ fi
 echo "[+] Python detected: $(python3 -V)"
 
 # 2. Verify python3-venv availability (common pitfall on Debian/Ubuntu)
-if ! python3 -m venv --help >/dev/null 2>&1; then
+# (there "python3 -m venv --help" works even without the package: only ensurepip tells them apart)
+if ! python3 -c "import venv, ensurepip" >/dev/null 2>&1; then
     echo "[!] Error: python3-venv module is missing."
     echo "    On Debian/Ubuntu/Kali run: sudo apt update && sudo apt install -y python3-venv python3-pip"
     exit 1
 fi
 
 # 3. Create isolated .venv
-if [ ! -x ".venv/bin/python" ]; then
+if [ ! -x ".venv/bin/python" ] || ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
     echo "[*] Creating isolated virtual environment (.venv)..."
-    python3 -m venv .venv
+    python3 -m venv --clear .venv   # --clear: also repairs one left half-made by an interrupted setup
 else
     echo "[+] Existing virtual environment detected (.venv)"
 fi
@@ -67,7 +68,12 @@ chmod +x start.sh install.sh
 
 echo ""
 echo "========================================================================"
-echo "  SETUP COMPLETATO CON SUCCESSO!"
-echo "  Tutti i pacchetti e i motori sono configurati."
+if [ "$BOOT_RC" -eq 0 ]; then
+    echo "  SETUP COMPLETATO CON SUCCESSO!"
+    echo "  Tutti i pacchetti e i motori sono configurati."
+else
+    echo "  SETUP COMPLETATO, MA ALCUNI MOTORI NON SONO STATI INSTALLATI."
+    echo "  Vedi il riepilogo qui sopra. UrielScan funziona con i motori disponibili."
+fi
 echo "  Per avviare UrielScan esegui: ./start.sh"
 echo "========================================================================"
