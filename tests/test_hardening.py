@@ -1,4 +1,5 @@
 """Regression tests for the v1.1 security review: each one fails on the 1.0 code."""
+import hashlib
 import json
 import sqlite3
 
@@ -127,6 +128,20 @@ def test_default_password_is_useless_from_the_network(admin):
             assert local.post("/api/auth/login", json=body, headers={header: "127.0.0.1"}).status_code == 403
     finally:
         execute("UPDATE users SET must_change_password = 0 WHERE username = 'admin';")
+
+
+def test_factory_password_of_an_old_database_is_flagged(admin):
+    row = db.get_user_by_username("admin")
+    try:
+        for password, flagged in (("admin", 1), ("chosen-by-the-owner", 0)):
+            legacy = hashlib.pbkdf2_hmac("sha256", password.encode(), b"salt", 100_000).hex()
+            assert auth.verify_password(password, "salt", legacy)
+            execute("UPDATE users SET password_hash = ?, salt = 'salt', must_change_password = 0 WHERE username = 'admin';", (legacy,))
+            db.init_db()
+            assert db.get_user_by_username("admin")["must_change_password"] == flagged
+    finally:
+        execute("UPDATE users SET password_hash = ?, salt = ?, must_change_password = 0 WHERE username = 'admin';",
+                (row["password_hash"], row["salt"]))
 
 
 def test_totp_is_rate_limited_and_single_use(admin):

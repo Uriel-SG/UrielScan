@@ -17,10 +17,21 @@
   # or via PowerShell:
   powershell -ExecutionPolicy Bypass -File .\install.ps1
   ```
-- **Linux / macOS**:
+- **Linux server** (always on, starts at boot, runs without root privileges):
   ```bash
-  chmod +x install.sh && ./install.sh
+  git clone https://github.com/Uriel-SG/UrielScan.git
+  cd UrielScan
+  sudo ./install.sh --service
   ```
+  One command installs the missing system packages and every engine, creates the `urielscan` user and the systemd service in `/opt/UrielScan`, asks for the admin password and starts UrielScan on `127.0.0.1:8000` (add `--port N` to change it). To reach it from outside, see the [Cloudflare Tunnel guide](docs/CLOUDFLARE_TUNNEL_GUIDE.md).
+- **Linux / macOS, on your own computer**:
+  ```bash
+  git clone https://github.com/Uriel-SG/UrielScan.git
+  cd UrielScan
+  ./install.sh && ./start.sh
+  ```
+
+The service does not run as root, so Nmap uses TCP connect scans there, and the features that need root (SYN scan, OS detection, Responder on ports below 1024) are limited.
 
 ### 2. Launch & Stop Application
 - **Windows**: Double-click `start.bat` — launches UrielScan silently in the background via `pythonw.exe` (no console window kept open), logs to `data/urielscan.log`, and automatically opens your browser once ready. Run `stop.bat` to stop it (or `start.bat --console` for visible terminal logs).
@@ -37,6 +48,14 @@ If you can only reach the server through a tunnel or another machine, set the fi
 The same tool offers `list-users` and `reset-2fa`. The interactive API documentation is off by default: start with `URIELSCAN_ENABLE_DOCS=1` to serve it at `/docs`.
 
 ### 3. Updating an Existing Installation
+
+**Linux service**: one line. It stops the service, backs up `data/` to `/var/backups/urielscan`, updates and restarts:
+
+```bash
+cd /opt/UrielScan && sudo git pull && sudo ./install.sh --service
+```
+
+**Everything else**:
 1. Stop UrielScan and back up the whole `data/` folder, **including the hidden files** `.cloud_key` and `.session_secret`: without `.cloud_key` the stored credentials cannot be decrypted.
 2. Replace the application files (keep `data/`, `reports/` and `bin/`), then run `install.sh` / `install.bat` again to add new dependencies.
 3. Start UrielScan: the database is migrated on first start. The migration is one-way, so going back to an older version means restoring the backup.

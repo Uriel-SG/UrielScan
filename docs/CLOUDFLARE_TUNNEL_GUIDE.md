@@ -24,7 +24,15 @@ This guide describes how to expose a self-hosted **UrielScan** instance securely
 
 ## 3. Running UrielScan as a Service (Linux `systemd` Example)
 
-Create `/etc/systemd/system/urielscan.service` (adjust user and paths as needed):
+The installer does all of this for you:
+
+```bash
+git clone https://github.com/Uriel-SG/UrielScan.git
+cd UrielScan
+sudo ./install.sh --service
+```
+
+To set it up by hand instead, create `/etc/systemd/system/urielscan.service` (adjust user and paths as needed):
 
 ```ini
 [Unit]

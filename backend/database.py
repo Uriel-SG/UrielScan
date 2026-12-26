@@ -339,6 +339,17 @@ def init_db() -> None:
         """, ("admin", p_hash, p_salt, must_change, now_iso))
         conn.commit()
 
+    # Databases of earlier releases may hold the factory password without the flag that keeps it off the network.
+    # Their hashes have no "pbkdf2_sha256$" prefix, so this looks at accounts not used since the update.
+    from backend.auth import verify_password
+    for row in cursor.execute(
+        "SELECT id, salt, password_hash FROM users WHERE username = 'admin' AND must_change_password = 0 "
+        "AND password_hash NOT LIKE 'pbkdf2_sha256$%';"
+    ).fetchall():
+        if verify_password("admin", row["salt"], row["password_hash"]):
+            cursor.execute("UPDATE users SET must_change_password = 1 WHERE id = ?;", (row["id"],))
+    conn.commit()
+
     # Clear legacy purple-shield placeholder SVG if still present in scanner_company_logo
     cursor.execute("SELECT value FROM settings WHERE key = 'scanner_company_logo';")
     logo_row = cursor.fetchone()

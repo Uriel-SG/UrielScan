@@ -3,6 +3,8 @@
 ## Unreleased
 
 - UrielScan is now released under the MIT License.
+- Linux servers: `sudo ./install.sh --service` does the whole setup (system packages, engines, user, systemd service, admin password), and updates an existing one after backing up its data.
+- Security: a database created by an early release, where the factory password was never changed, is now recognised, so `admin` / `admin` is refused from the network there too.
 - Linux: `./install.sh` works right after `git clone`, stops with a clear message when `python3-venv` is missing, repairs a half-made `.venv`, and says when some engines could not be installed.
 
 ## 1.1.0
