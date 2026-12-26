@@ -13,6 +13,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
+from backend.privileges import grant_raw_network
+
 # ---------------------------------------------------------------------
 # Targets
 # ---------------------------------------------------------------------
@@ -195,13 +197,17 @@ async def run_process(
     env: Optional[Dict[str, str]] = None,
     cwd: Optional[str] = None,
     max_output: int = 64 * 1024 * 1024,
+    raw_network: bool = False,
 ) -> ProcResult:
     """Run a command (never through a shell) and always reap it, with all its children.
 
     Output produced before a timeout or a stop is returned, not lost. ``on_line`` receives stdout lines live.
+    ``raw_network`` lets this program alone use raw sockets (only if privileges.raw_network_available()).
     Raises only if the program cannot be started.
     """
     options: Dict[str, Any] = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {"start_new_session": True}
+    if raw_network:
+        options["preexec_fn"] = grant_raw_network
     proc = await asyncio.create_subprocess_exec(
         *[str(a) for a in args],
         stdin=asyncio.subprocess.PIPE if input_data is not None else asyncio.subprocess.DEVNULL,

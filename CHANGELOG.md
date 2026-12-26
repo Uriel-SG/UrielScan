@@ -4,6 +4,8 @@
 
 - UrielScan is now released under the MIT License.
 - Linux servers: `sudo ./install.sh --service` does the whole setup (system packages, engines, user, systemd service, admin password), and updates an existing one after backing up its data.
+- Linux service: Nmap can do SYN scans, UDP scans and OS detection without root. The permission goes to Nmap only, not to the other engines. The passive LAN listener can also use UDP 137.
+- Responder Active Mode without root now stops with a clear error. In a scan it used to end as if no vulnerable host had been found.
 - Security: a database created by an early release, where the factory password was never changed, is now recognised, so `admin` / `admin` is refused from the network there too.
 - Linux: `./install.sh` works right after `git clone`, stops with a clear message when `python3-venv` is missing, repairs a half-made `.venv`, and says when some engines could not be installed.
 

@@ -31,7 +31,7 @@
   ./install.sh && ./start.sh
   ```
 
-The service does not run as root, so Nmap uses TCP connect scans there, and the features that need root (SYN scan, OS detection, Responder on ports below 1024) are limited.
+The service never runs as root. Nmap alone gets the one extra permission it needs (`CAP_NET_RAW`), so SYN scans, UDP scans and OS detection work. To do without it, set an empty `AmbientCapabilities=` in `/etc/systemd/system/urielscan.service`, then run `sudo systemctl daemon-reload && sudo systemctl restart urielscan`. The only feature left out is Responder's **Active Mode**, which needs full root: run it from a test machine inside the client's LAN, not from a server reachable from the Internet.
 
 ### 2. Launch & Stop Application
 - **Windows**: Double-click `start.bat` — launches UrielScan silently in the background via `pythonw.exe` (no console window kept open), logs to `data/urielscan.log`, and automatically opens your browser once ready. Run `stop.bat` to stop it (or `start.bat --console` for visible terminal logs).

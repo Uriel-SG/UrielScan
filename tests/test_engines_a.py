@@ -18,7 +18,7 @@ from backend.crypto import seal_value
 from backend.scanners import (
     archive_utils, nat_guard, native_engine, nmap_engine, nuclei_engine, orchestrator, tor_engine, zap_engine,
 )
-from backend.scanners.common import EngineStatus
+from backend.scanners.common import EngineStatus, ProcResult
 from backend.scanners.deduplicator import consolidate_findings
 
 database.init_db()
@@ -232,6 +232,25 @@ def test_nmap_never_runs_behind_a_proxy(monkeypatch):
     status = EngineStatus()
     res = asyncio.run(nmap_engine.run_nmap_scan("example.com", proxy_url="socks5://127.0.0.1:1", status=status))
     assert res["skipped_for_proxy"] and status.status == "skipped"
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_raw_network_goes_to_nmap_only_when_the_service_has_it(monkeypatch, available):
+    calls = []
+
+    async def fake_run(args, **kw):
+        calls.append((args, kw["raw_network"]))
+        return ProcResult(returncode=0, stdout=b"<nmaprun></nmaprun>")
+
+    monkeypatch.setattr(nmap_engine, "detect_nmap", lambda: {"installed": True, "version": "7", "path": "nmap"})
+    monkeypatch.setattr(nmap_engine, "is_admin", lambda: False)
+    monkeypatch.setattr(nmap_engine, "raw_network_available", lambda: available)
+    monkeypatch.setattr(nmap_engine, "run_process", fake_run)
+    asyncio.run(nmap_engine.run_nmap_scan("192.0.2.0/30", nmap_flags="-sS -O"))
+    assert len(calls) == 2  # host discovery, then the scan
+    for args, raw in calls:
+        assert raw is available and ("--privileged" in args) is available
+    assert ("-sS" in calls[1][0], "-O" in calls[1][0], "-sT" in calls[1][0]) == (available, available, not available)
 
 
 # ---------------------------------------------------------------- Nuclei and ZAP

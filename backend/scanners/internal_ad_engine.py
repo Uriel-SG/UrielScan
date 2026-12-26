@@ -139,6 +139,12 @@ def _responder_home() -> Optional[Path]:
     return None
 
 
+def _require_root_for_active() -> None:
+    """Responder.py refuses to start without root. Say so, instead of reporting a test that never ran as clean."""
+    if os.name != "nt" and os.geteuid() != 0:
+        raise RuntimeError("Responder Active Mode va avviato come root: il servizio di UrielScan non lo è, per sicurezza. Usa una macchina di test nella LAN del cliente, oppure la Passive Mode.")
+
+
 def detect_internal_tools() -> Dict[str, Dict[str, Any]]:
     nxc_bin = _find_netexec_binary()
     bh_bin = _venv_exe(BH_VENV_DIR, ["bloodhound-python.exe", "bloodhound-python"]) or (
@@ -1238,6 +1244,7 @@ def start_responder_session(
         resp_home = _responder_home()
         if not resp_home:
             raise RuntimeError("Installazione Responder non trovata su questo host (Active Mode richiede Responder su Linux/root; usa Passive Mode su Windows).")
+        _require_root_for_active()
 
     stop_evt = threading.Event()
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -1508,6 +1515,7 @@ async def run_lan_broadcast_audit(
         resp_home = _responder_home()
         if not resp_home:
             raise RuntimeError("Responder non disponibile per Active Mode (richiesto ambiente Linux/root).")
+        _require_root_for_active()
         work = Path(tempfile.mkdtemp(prefix="uriel_responder_"))
         try:
             private = _build_responder_tree(resp_home, work, chosen, options or dict(DEFAULT_RESPONDER_OPTIONS))

@@ -6,6 +6,7 @@ Offline and fast: no third-party host is contacted. tests/conftest.py gives each
 import asyncio
 import io
 import json
+import os
 import time
 import zipfile
 
@@ -236,6 +237,16 @@ def test_responder_active_requires_interface():
         asyncio.run(iad.run_lan_broadcast_audit(mode="active", active_authorized=False))
     with pytest.raises(ValueError):
         asyncio.run(iad.run_lan_broadcast_audit(mode="active", active_authorized=True, interface="all"))
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="Linux and macOS only")
+def test_responder_active_without_root_is_an_error_not_a_clean_result(monkeypatch, tmp_path):
+    monkeypatch.setattr(iad, "_responder_home", lambda: tmp_path)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    with pytest.raises(RuntimeError, match="root"):
+        asyncio.run(iad.run_lan_broadcast_audit(mode="active", active_authorized=True, interface="eth0"))
+    with pytest.raises(RuntimeError, match="root"):
+        iad.start_responder_session(mode="active", active_authorized=True, interface="eth0")
 
 
 # --------------------------------------------------------------------------- AI engine

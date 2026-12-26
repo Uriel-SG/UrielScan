@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional, Callable, Set, Tuple
 import httpx
 
+from backend.privileges import raw_network_available
 from backend.scanners.archive_utils import cached_probe, safe_extract_zip, stream_download
 from backend.scanners.common import EngineStatus, expand_group, parse_targets, run_process
 
@@ -884,14 +885,17 @@ async def run_nmap_scan(
     if not detection["installed"]:
         raise RuntimeError("Nmap non è installato sul sistema o non è raggiungibile.")
 
+    nmap_bin = detection["path"]
     if onion_mode or proxy_url:
         # Nmap opens raw/UDP sockets and resolves names by itself: no wrapper makes that leak-proof.
         log("INFO", "[Nmap Engine] Saltato in modalità Onion/Proxy per prevenire DNS/IP leak: port scan eseguito via tunnel SOCKS5 Native Net.")
         status.degrade("skipped", "Nmap non può passare da un proxy senza esporre l'IP reale")
         return {"hosts": [], "findings": [], "skipped_for_proxy": True, "status": status}
 
-    admin = is_admin()
-    clean_flags, dropped_flags, embedded = _parse_flags(nmap_flags, admin)
+    # Not root, but allowed to give Nmap the raw sockets it needs: Nmap has to be told, or it only looks at the user id
+    raw_network = not is_admin() and raw_network_available()
+    nmap_cmd = [nmap_bin, "--privileged"] if raw_network else [nmap_bin]
+    clean_flags, dropped_flags, embedded = _parse_flags(nmap_flags, is_admin() or raw_network)
     if dropped_flags:
         log("WARN", f"[Nmap Engine] Opzioni non applicate: {', '.join(dropped_flags)}")
 
@@ -914,7 +918,6 @@ async def run_nmap_scan(
     if not parsed:
         raise ValueError("Nessun target valido specificato per la scansione Nmap.")
 
-    nmap_bin = detection["path"]
     explicit = list(dict.fromkeys(t.host for t in parsed if not t.is_group))
     extra_ports: Dict[str, Set[int]] = {}
     for t in parsed:
@@ -939,9 +942,10 @@ async def run_nmap_scan(
             batch = [a for a in group_addresses if (":" in a) == (family == 6)]
             if not batch:
                 continue
-            args = [nmap_bin] + (["-6"] if family == 6 else []) + ["-sn", "-oX", "-", "-iL", "-"]
+            args = nmap_cmd + (["-6"] if family == 6 else []) + ["-sn", "-oX", "-", "-iL", "-"]
             res = await run_process(
                 args, timeout=120 + len(batch) * 0.5, should_stop=should_stop, input_data="\n".join(batch).encode("ascii"),
+                raw_network=raw_network,
             )
             for sh in parse_nmap_xml(res.text, None)[0]:
                 discovered_hosts_meta[sh["ip"]] = sh
@@ -996,7 +1000,7 @@ async def run_nmap_scan(
     raw_xml: List[str] = []
     commands: List[str] = []
     for extra, batch in jobs:
-        args = [nmap_bin, "-oX", "-"] + clean_flags + extra
+        args = nmap_cmd + ["-oX", "-"] + clean_flags + extra
         if script_arg:
             args += ["--script", script_arg]
         args += ["-iL", "-"]
@@ -1004,7 +1008,9 @@ async def run_nmap_scan(
         commands.append(cmd_str)
         log("INFO", f"Avvio esecuzione Nmap su {len(batch)} host: {cmd_str}")
         total = min(per_host * (1 + (len(batch) - 1) // 16) + 120, 4 * 3600)
-        res = await run_process(args, timeout=total, should_stop=should_stop, input_data="\n".join(batch).encode("ascii"))
+        res = await run_process(
+            args, timeout=total, should_stop=should_stop, input_data="\n".join(batch).encode("ascii"), raw_network=raw_network,
+        )
         raw_xml.append(res.text)
         job_hosts, job_findings = parse_nmap_xml(res.text, log_callback)
         _merge_hosts(hosts, job_hosts)

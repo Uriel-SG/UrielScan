@@ -46,6 +46,9 @@ WorkingDirectory=/opt/UrielScan
 ExecStart=/opt/UrielScan/.venv/bin/python /opt/UrielScan/run.py --no-browser --host 127.0.0.1 --port 8000
 Restart=always
 RestartSec=5
+# Lets Nmap do SYN, UDP and OS detection scans without root
+AmbientCapabilities=CAP_NET_RAW CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 PrivateTmp=true
 UMask=0077

@@ -101,11 +101,14 @@ def main():
 
     args = parser.parse_args()
 
-    _ensure_dependencies()
-
     # Ensure current directory is in sys.path
     if str(BASE_DIR) not in sys.path:
         sys.path.insert(0, str(BASE_DIR))
+
+    from backend.privileges import withdraw_from_children  # standard library only: safe before the check below
+
+    withdraw_from_children()
+    _ensure_dependencies()
 
     browse_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
     url = f"http://{browse_host}:{args.port}"

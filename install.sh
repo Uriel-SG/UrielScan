@@ -115,7 +115,20 @@ move_to_opt() {
     cd "$OPT_DIR"
 }
 
+# Lets Nmap do SYN, UDP and OS detection scans, and the passive LAN listener use UDP 137, without root: UrielScan
+# passes the first one on to Nmap only (backend/privileges.py). Left out where the machine itself does not have them.
+NET_CAPS="CAP_NET_RAW CAP_NET_BIND_SERVICE"
+net_caps_available() {
+    local bounding; bounding="$(sed -nE 's/^CapBnd:[[:space:]]*//p' /proc/self/status)"
+    (( (0x$bounding >> 13 & 1) && (0x$bounding >> 10 & 1) ))
+}
+
 write_unit() {
+    local caps=""
+    if net_caps_available; then
+        caps="AmbientCapabilities=$NET_CAPS
+CapabilityBoundingSet=$NET_CAPS"
+    fi
     cat > "$UNIT" <<UNIT_EOF
 [Unit]
 Description=UrielScan Purple Team Platform
@@ -129,6 +142,7 @@ WorkingDirectory=$APP_DIR
 ExecStart="$APP_DIR/.venv/bin/python" "$APP_DIR/run.py" --no-browser --host 127.0.0.1 --port ${PORT:-8000}
 Restart=always
 RestartSec=5
+${caps:-# No raw network access on this machine: Nmap uses TCP connect scans}
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full
@@ -145,6 +159,10 @@ setup_unit() {
     if [ "$KEEP_UNIT" = 1 ] && [ -z "$PORT" ]; then
         # The administrator's own settings stay: only the interpreter and the path are brought up to date
         sed -E "s#^ExecStart=\"?[^ ]+ +\"?[^ ]*run\.py\"?#ExecStart=\"$APP_DIR/.venv/bin/python\" \"$APP_DIR/run.py\"#; s#^WorkingDirectory=.*#WorkingDirectory=$APP_DIR#" "$UNIT" > "$UNIT.new"
+        # Capabilities the administrator already decided on, even "AmbientCapabilities=" (none), are not touched
+        if net_caps_available && ! grep -qsE '^(AmbientCapabilities|CapabilityBoundingSet)=' "$UNIT" "$UNIT".d/*.conf; then
+            sed -i "/^User=/a AmbientCapabilities=$NET_CAPS" "$UNIT.new"
+        fi
         if cmp -s "$UNIT" "$UNIT.new"; then rm -f "$UNIT.new"; return; fi
         cp -p "$UNIT" "$UNIT.bak"; cat "$UNIT.new" > "$UNIT"; rm -f "$UNIT.new"
     else
