@@ -3,11 +3,18 @@ updates:
   - package-ecosystem: pip
     directory: /
     schedule: { interval: weekly }
+    # requirements.txt only sets minimum versions, so new releases are installed
+    # anyway. Raise a minimum only when needed: some releases drop Python 3.10.
+    versioning-strategy: increase-if-necessary
   - package-ecosystem: npm
     directory: /frontend
     schedule: { interval: weekly }
     groups:
       frontend: { patterns: ["*"] }
+    ignore:
+      # Tailwind CSS 4 needs a manual migration of the configuration and styles.
+      - dependency-name: tailwindcss
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }
